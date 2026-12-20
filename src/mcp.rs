@@ -298,6 +298,9 @@ fn card_summary(c: &crate::model::TaskCard) -> Value {
     if let Some(e) = &m.eval_status {
         obj.insert("eval_status".into(), json!(e));
     }
+    if let Some(s) = &m.ships_to {
+        obj.insert("ships_to".into(), json!(s));
+    }
     if m.approved_eval.is_some() {
         obj.insert("auto_accept".into(), json!(true));
     }

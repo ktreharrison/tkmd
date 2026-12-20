@@ -131,6 +131,9 @@ pub struct TaskFrontmatter {
     /// How the final sign-off was given (`interactive` or `auto:eval`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<String>,
+    /// Where this change lands (e.g. `origin/main` or a PR/CR URL), checked at sign-off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ships_to: Option<String>,
     pub created: String,
     pub updated: String,
     #[serde(default = "default_true")]

@@ -243,6 +243,10 @@ pub struct Policy {
     /// Off by default: new tasks belong to the configured owner.
     #[serde(default)]
     pub assign_on_claim: bool,
+    /// Flag `pending-close` cards whose review receipt is at least this many days old.
+    /// `0` disables the warning. Default: 7.
+    #[serde(default = "default_stale_eval_days")]
+    pub stale_eval_days: u64,
 }
 
 impl Default for Policy {
@@ -252,12 +256,17 @@ impl Default for Policy {
             eval_timeout_secs: default_eval_timeout(),
             allow_non_tty_yes: false,
             assign_on_claim: false,
+            stale_eval_days: default_stale_eval_days(),
         }
     }
 }
 
 fn default_eval_timeout() -> u64 {
     600
+}
+
+fn default_stale_eval_days() -> u64 {
+    7
 }
 
 /// How a caller asks to close a task. Only the CLI, after checking for a human at a

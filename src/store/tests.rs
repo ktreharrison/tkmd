@@ -2604,3 +2604,203 @@ fn test_parallel_publishers_agree_on_one_complete_config() {
     assert!(results.iter().all(|(_, v)| v == first), "{results:?}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_find_task_not_found_names_searched_boards_and_hints() {
+    let tmp = std::env::temp_dir().join(format!("tkmd-issue12-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let global_dir = tmp.join("global");
+    let local_dir = tmp.join("local");
+    fs::create_dir_all(global_dir.join("tasks")).unwrap();
+    fs::create_dir_all(local_dir.join("tasks")).unwrap();
+
+    let make_store = |root: &Path, scope: CardScope, active: ScopeSelection| TaskStore {
+        config: AppConfig {
+            mode: "cli".to_string(),
+            vault_path: root.to_string_lossy().to_string(),
+            tasks_dir: "tasks".to_string(),
+            base_file: String::new(),
+            daily_dir: String::new(),
+            default_owner: "ken".to_string(),
+            obsidian_vault_name: None,
+            editor: None,
+            policy: Policy::default(),
+            hooks: Hooks::default(),
+        },
+        tasks_path: root.join("tasks"),
+        daily_path: root.to_path_buf(),
+        scope,
+        peer: None,
+        active_scope: active,
+        uninitialized_git_repo: None,
+        is_uninitialized_local: false,
+    };
+
+    // 1. Global-only (Auto outside any repo with ./tasks)
+    let global_only = make_store(&global_dir, CardScope::Global, ScopeSelection::Auto);
+    let err = global_only.find_task("23").unwrap_err().to_string();
+    assert!(err.contains("Task '23' not found"), "{err}");
+    assert!(
+        err.contains(&format!("global ({})", global_dir.join("tasks").display())),
+        "{err}"
+    );
+    assert!(err.contains("cd") && err.contains("-A"), "{err}");
+
+    // 2. Local-only (-L) with a peer that must NOT be searched
+    let mut local_only = make_store(&local_dir, CardScope::Local, ScopeSelection::Local);
+    local_only.peer = Some(Box::new(make_store(
+        &global_dir,
+        CardScope::Global,
+        ScopeSelection::Global,
+    )));
+    let err_l = local_only.find_task("23").unwrap_err().to_string();
+    assert!(
+        err_l.contains(&format!("local ({})", local_dir.join("tasks").display())),
+        "{err_l}"
+    );
+    assert!(
+        !err_l.contains(&global_dir.join("tasks").display().to_string()),
+        "should not list unsearched global peer: {err_l}"
+    );
+    assert!(err_l.contains("-G") && err_l.contains("-A"), "{err_l}");
+
+    // 3. Auto with local + global peer: reports both searched boards
+    let mut both = make_store(&local_dir, CardScope::Local, ScopeSelection::Auto);
+    both.peer = Some(Box::new(make_store(
+        &global_dir,
+        CardScope::Global,
+        ScopeSelection::Global,
+    )));
+    let err_both = both.find_task("23").unwrap_err().to_string();
+    assert!(
+        err_both.contains(&format!("local ({})", local_dir.join("tasks").display())),
+        "{err_both}"
+    );
+    assert!(
+        err_both.contains(&format!("global ({})", global_dir.join("tasks").display())),
+        "{err_both}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_stale_eval_days_flags_old_pending_close_receipts() {
+    let (store, tmp) = hook_store("stale-eval", CardScope::Local, Hooks::default());
+    let card = store
+        .add_task("p1 Ship fix", None, vec![], Some("exit 0".into()), None)
+        .unwrap();
+    let mut reviewed = store
+        .submit_for_review(&card.meta.id, "claude", Some("ready"), None)
+        .unwrap();
+
+    // Fresh submission is not stale under default 7-day threshold
+    assert_eq!(receipt::stale_eval_days(&reviewed, 7), None);
+
+    // Backdate receipt by 30 days
+    let old_ts = (chrono::Utc::now() - chrono::Duration::days(30)).to_rfc3339();
+    reviewed.meta.receipt.as_mut().unwrap().submitted_at = old_ts;
+    let stale = receipt::stale_eval_days(&reviewed, 7);
+    assert!(
+        stale.is_some_and(|d| d >= 29),
+        "expected >=29d, got {stale:?}"
+    );
+
+    // Threshold 0 disables the check
+    assert_eq!(receipt::stale_eval_days(&reviewed, 0), None);
+
+    // Non-pending-close status is never flagged
+    reviewed.meta.status = TaskStatus::Done;
+    assert_eq!(receipt::stale_eval_days(&reviewed, 7), None);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_ships_to_roundtrip_and_git_ref_check() {
+    let (store, tmp) = hook_store("ships-to", CardScope::Local, Hooks::default());
+
+    // Initialize a small git repo in `tmp` with two diverged branches: `main` and `work`
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&tmp)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    fs::write(tmp.join("a.txt"), "base\n").unwrap();
+    git(&["add", "a.txt"]);
+    git(&["commit", "-m", "base commit"]);
+
+    // Add card with ships_to = main
+    let card = store
+        .add_task_with_ships_to(
+            "p1 Feature",
+            None,
+            vec![],
+            Some("exit 0".into()),
+            None,
+            Some("main".into()),
+        )
+        .unwrap();
+    assert_eq!(card.meta.ships_to.as_deref(), Some("main"));
+
+    // On main, HEAD is merged into main
+    let desc_merged = receipt::describe_ships_to(&store, "main");
+    assert!(desc_merged.contains("HEAD merged"), "{desc_merged}");
+
+    // Move HEAD onto an unmerged branch commit: now HEAD is not in `main`
+    git(&["checkout", "-b", "work"]);
+    fs::write(tmp.join("a.txt"), "work\n").unwrap();
+    git(&["add", "a.txt"]);
+    git(&["commit", "-m", "work commit"]);
+    let desc_unmerged = receipt::describe_ships_to(&store, "main");
+    assert!(
+        desc_unmerged.contains("local HEAD not in ref"),
+        "{desc_unmerged}"
+    );
+    assert!(desc_unmerged.contains("base commit"), "{desc_unmerged}");
+
+    // URL targets pass through untouched
+    assert_eq!(
+        receipt::describe_ships_to(&store, "https://github.com/ktreharrison/tkmd/pull/99"),
+        "https://github.com/ktreharrison/tkmd/pull/99"
+    );
+
+    // Updating ships_to on a pending-close card must NOT invalidate the receipt
+    let reviewed = store
+        .submit_for_review(&card.meta.id, "claude", None, None)
+        .unwrap();
+    assert_eq!(reviewed.meta.status, TaskStatus::PendingClose);
+    let updated = store
+        .update_task_with_ships_to(
+            &card.meta.id,
+            None,
+            None,
+            None,
+            None,
+            vec![],
+            None,
+            None,
+            Some("https://github.com/ktreharrison/tkmd/pull/99".into()),
+        )
+        .unwrap();
+    assert_eq!(updated.meta.status, TaskStatus::PendingClose);
+    assert!(updated.meta.receipt.is_some());
+    assert_eq!(
+        updated.meta.ships_to.as_deref(),
+        Some("https://github.com/ktreharrison/tkmd/pull/99")
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}

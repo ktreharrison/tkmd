@@ -11,6 +11,69 @@ use std::process::Command;
 /// Most files an eval command may pin (anything beyond is ignored).
 const MAX_EVAL_INPUTS: usize = 32;
 
+/// Whole days elapsed since a card's review receipt was submitted, if present and parseable.
+pub fn receipt_age_days(card: &TaskCard) -> Option<i64> {
+    let submitted_at = card.meta.receipt.as_ref()?.submitted_at.as_str();
+    let dt = chrono::DateTime::parse_from_rfc3339(submitted_at).ok()?;
+    let elapsed = chrono::Utc::now().signed_duration_since(dt.with_timezone(&chrono::Utc));
+    Some(elapsed.num_days().max(0))
+}
+
+/// If `card` is `pending-close` and its review receipt is at least `threshold_days` old,
+/// returns the age in whole days. `threshold_days == 0` disables the check.
+pub fn stale_eval_days(card: &TaskCard, threshold_days: u64) -> Option<i64> {
+    if threshold_days == 0 || card.meta.status != TaskStatus::PendingClose {
+        return None;
+    }
+    let days = receipt_age_days(card)?;
+    (days >= threshold_days as i64).then_some(days)
+}
+
+/// Describe a card's `ships_to` target (`origin/main`, a PR/CR URL, etc.) for display at sign-off.
+/// For git refs inside a git workspace, checks whether local `HEAD` is an ancestor of the ref and
+/// includes the ref's latest commit summary so diverged or rebased worktrees stand out.
+pub fn describe_ships_to(store: &TaskStore, target: &str) -> String {
+    let target = target.trim();
+    if target.starts_with("http://") || target.starts_with("https://") {
+        return target.to_string();
+    }
+    let dir = Path::new(&store.config.vault_path);
+    let Some(top) = git_output(dir, &["rev-parse", "--show-toplevel"], None).map(PathBuf::from)
+    else {
+        return format!("{} (not in a git repo)", target);
+    };
+    if git_output(&top, &["rev-parse", "--verify", "--quiet", target], None).is_none() {
+        return format!("{} (ref not found locally; run `git fetch`?)", target);
+    }
+    let latest = git_output(&top, &["log", "-1", "--format=%h %cs %s", target], None)
+        .map(|s| {
+            let trimmed = s.trim();
+            if trimmed.chars().count() > 64 {
+                let cut: String = trimmed.chars().take(63).collect();
+                format!("{}…", cut)
+            } else {
+                trimmed.to_string()
+            }
+        })
+        .unwrap_or_default();
+    let head_in_target = Command::new("git")
+        .arg("-C")
+        .arg(&top)
+        .args(["merge-base", "--is-ancestor", "HEAD", target])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let status = if head_in_target {
+        "HEAD merged"
+    } else {
+        "local HEAD not in ref (unmerged or rebased)"
+    };
+    if latest.is_empty() {
+        format!("{} ({})", target, status)
+    } else {
+        format!("{} ({}; latest: {})", target, status, latest)
+    }
+}
+
 #[cfg(unix)]
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;

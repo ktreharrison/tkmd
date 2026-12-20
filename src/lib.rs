@@ -96,6 +96,9 @@ enum Commands {
         /// Agent session ID or full resume command (e.g. 8y9380573586 or "claude -r 8y9380573586")
         #[arg(short, long)]
         session: Option<String>,
+        /// Where this change lands (e.g. `origin/main` or a PR/CR URL), checked at sign-off
+        #[arg(long)]
+        ships_to: Option<String>,
     },
     /// List tasks (alias: `l`)
     #[command(visible_alias = "l")]
@@ -255,6 +258,9 @@ enum Commands {
         /// Replace the details / specification text (as `tk add -d`); pass "" to clear it
         #[arg(short, long)]
         details: Option<String>,
+        /// Set or clear where this change lands (e.g. `origin/main` or a PR/CR URL); pass "" to clear
+        #[arg(long)]
+        ships_to: Option<String>,
     },
     /// Open a task card or Kanban board in Obsidian (or $EDITOR in CLI mode) (alias: `o`)
     #[command(visible_alias = "o")]
@@ -747,6 +753,18 @@ fn print_dashboard_table(store: &TaskStore, cards: &[TaskCard]) {
             };
             let scope_tag_len = if is_all { 6 } else { 0 };
 
+            let owning = store.owning_peer(c).unwrap_or(store);
+            let stale_days =
+                store::receipt::stale_eval_days(c, owning.config.policy.stale_eval_days);
+            let (stale_badge, stale_vis_len) = match stale_days {
+                Some(d) => {
+                    let raw = format!("[stale: {}d]", d);
+                    let len = raw.chars().count() + 1;
+                    (format!(" {ORANGE}{}{RESET}", raw), len)
+                }
+                None => (String::new(), 0),
+            };
+
             if term_w >= 115 {
                 let ev_label = match ev {
                     "passed (no-eval)" => "passed (auto)",
@@ -765,15 +783,17 @@ fn print_dashboard_table(store: &TaskStore, cards: &[TaskCard]) {
                 let overhead = 51
                     + resume_vis_len
                     + scope_tag_len
+                    + stale_vis_len
                     + ev_label.chars().count().saturating_sub(6);
                 let max_t = term_w.saturating_sub(overhead).max(10);
                 let t = truncate_str(&c.meta.title, max_t);
                 println!(
-                    "  {BOLD}{:<6}{RESET} {} {} {DIM}[eval: {}]{RESET} {}{}{} {DIM}-> tk d {}{RESET}",
+                    "  {BOLD}{:<6}{RESET} {} {} {DIM}[eval: {}]{RESET}{} {}{}{} {DIM}-> tk d {}{RESET}",
                     c.meta.id,
                     color_priority(&c.meta.priority),
                     color_owner(&c.meta.owner, 9),
                     ev_label,
+                    stale_badge,
                     scope_tag,
                     t,
                     resume_hint,
@@ -787,14 +807,15 @@ fn print_dashboard_table(store: &TaskStore, cards: &[TaskCard]) {
                     "failed" => format!("{RED}fail{RESET}"),
                     _ => format!("{DIM}none{RESET}"),
                 };
-                let overhead = 32 + scope_tag_len;
+                let overhead = 32 + scope_tag_len + stale_vis_len;
                 let max_t = term_w.saturating_sub(overhead).max(12);
                 let t = truncate_str(&c.meta.title, max_t);
                 println!(
-                    "  {BOLD}{:<6}{RESET} {} {DIM}[{}]{RESET} {}{} {DIM}-> tk d {}{RESET}",
+                    "  {BOLD}{:<6}{RESET} {} {DIM}[{}]{RESET}{} {}{} {DIM}-> tk d {}{RESET}",
                     c.meta.id,
                     color_priority_compact(&c.meta.priority),
                     ev_badge,
+                    stale_badge,
                     scope_tag,
                     t,
                     short_id
@@ -1047,7 +1068,7 @@ fn print_review_dashboard(store: &TaskStore) -> Result<()> {
             local_pending.len()
         );
         for c in &local_pending {
-            print_review_card_summary(c);
+            print_review_card_summary(store, c);
         }
     }
 
@@ -1057,7 +1078,7 @@ fn print_review_dashboard(store: &TaskStore) -> Result<()> {
             global_pending.len()
         );
         for c in &global_pending {
-            print_review_card_summary(c);
+            print_review_card_summary(store, c);
         }
     }
 
@@ -1073,7 +1094,7 @@ fn print_review_dashboard(store: &TaskStore) -> Result<()> {
     Ok(())
 }
 
-fn print_review_card_summary(c: &TaskCard) {
+fn print_review_card_summary(store: &TaskStore, c: &TaskCard) {
     let short_id = c
         .meta
         .id
@@ -1085,16 +1106,34 @@ fn print_review_card_summary(c: &TaskCard) {
         "failed" => format!("{RED}eval: failed{RESET}"),
         _ => format!("{DIM}no-eval{RESET}"),
     };
+    let owning = store.owning_peer(c).unwrap_or(store);
+    let stale_days = store::receipt::stale_eval_days(c, owning.config.policy.stale_eval_days);
+    let stale_tag = stale_days
+        .map(|d| format!(" {ORANGE}[stale: {}d]{RESET}", d))
+        .unwrap_or_default();
 
     println!(
-        "  {BOLD}{:<6}{RESET} {} {} [{}] {} {DIM}-> tk d {}{RESET}",
+        "  {BOLD}{:<6}{RESET} {} {} [{}]{} {} {DIM}-> tk d {}{RESET}",
         c.meta.id,
         color_priority(&c.meta.priority),
         color_owner(&c.meta.owner, 9),
         ev_colored,
+        stale_tag,
         c.meta.title,
         short_id
     );
+    if let Some(days) = stale_days {
+        println!(
+            "         {ORANGE}↳ warning:{RESET} eval submitted {}d ago (stale; verify against shipped code or re-run `tk r {}`)",
+            days, short_id
+        );
+    }
+    if let Some(ref target) = c.meta.ships_to {
+        println!(
+            "         {DIM}↳ ships_to:{RESET} {AQUA}{}{RESET}",
+            store::receipt::describe_ships_to(owning, target)
+        );
+    }
     if let Some(cmd) = c.meta.resume_command() {
         println!(
             "         {DIM}↳ resume:{RESET} {AQUA}{cmd}{RESET} {DIM}(or `tk u {short_id}`){RESET}"
@@ -1155,9 +1194,17 @@ pub fn run() -> Result<()> {
             dod,
             eval,
             session,
+            ships_to,
         } => {
             let input = shorthand.join(" ");
-            let card = store.add_task(&input, details.as_deref(), dod, eval, session)?;
+            let card = store.add_task_with_ships_to(
+                &input,
+                details.as_deref(),
+                dod,
+                eval,
+                session,
+                ships_to,
+            )?;
             println!(
                 "{GREEN}✓ Created{RESET} {BOLD}{}{RESET} [{}] ({}) -> {BOLD}{}{RESET}",
                 card.meta.id,
@@ -1259,6 +1306,21 @@ pub fn run() -> Result<()> {
                 println!(
                     "{DIM}Auto-accept:{RESET} {GREEN}closes when `{}` passes{RESET}",
                     a
+                );
+            }
+            let owning = store.owning_peer(&card).unwrap_or(&store);
+            if let Some(ref target) = card.meta.ships_to {
+                println!(
+                    "{DIM}Ships to:{RESET}   {AQUA}{}{RESET}",
+                    store::receipt::describe_ships_to(owning, target)
+                );
+            }
+            if let Some(days) =
+                store::receipt::stale_eval_days(&card, owning.config.policy.stale_eval_days)
+            {
+                println!(
+                    "{ORANGE}Stale eval:{RESET} submitted {}d ago (verify against shipped code or re-run `tk r {}`)",
+                    days, card.meta.id
                 );
             }
             println!("{DIM}File:       {}{RESET}\n", card.path);
@@ -1529,8 +1591,11 @@ pub fn run() -> Result<()> {
             dod,
             eval,
             details,
+            ships_to,
         } => {
-            let card = store.update_task(&id, title, priority, owner, due, dod, eval, details)?;
+            let card = store.update_task_with_ships_to(
+                &id, title, priority, owner, due, dod, eval, details, ships_to,
+            )?;
             println!(
                 "{GREEN}✏️  Updated{RESET} {BOLD}{}{RESET} ({})",
                 card.meta.id, card.meta.title
@@ -2869,6 +2934,7 @@ fn cli_approval(store: &TaskStore, cards: &[TaskCard], yes: bool) -> Result<Appr
             card.meta.owner,
             card.meta.status.as_str()
         )?;
+        let owning = store.owning_peer(card).unwrap_or(store);
         if let Some(r) = &card.meta.receipt {
             writeln!(
                 err,
@@ -2884,6 +2950,22 @@ fn cli_approval(store: &TaskStore, cards: &[TaskCard], yes: bool) -> Result<Appr
             if r.eval_result == "no-eval" {
                 writeln!(err, "      {ORANGE}warning:{RESET} no automated check ran")?;
             }
+            if let Some(days) =
+                store::receipt::stale_eval_days(card, owning.config.policy.stale_eval_days)
+            {
+                writeln!(
+                    err,
+                    "      {ORANGE}warning:{RESET} eval submitted {}d ago (stale; verify against shipped code before closing)",
+                    days
+                )?;
+            }
+        }
+        if let Some(ref target) = card.meta.ships_to {
+            writeln!(
+                err,
+                "      {DIM}ships_to:{RESET} {}",
+                store::receipt::describe_ships_to(owning, target)
+            )?;
         }
         let change = card
             .meta

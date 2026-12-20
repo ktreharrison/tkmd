@@ -801,6 +801,18 @@ views:
         eval: Option<String>,
         session_id: Option<String>,
     ) -> Result<TaskCard> {
+        self.add_task_with_ships_to(raw_input, details, dod, eval, session_id, None)
+    }
+
+    pub fn add_task_with_ships_to(
+        &self,
+        raw_input: &str,
+        details: Option<&str>,
+        dod: Vec<String>,
+        eval: Option<String>,
+        session_id: Option<String>,
+        ships_to: Option<String>,
+    ) -> Result<TaskCard> {
         let mut parsed = parse_todotxt(raw_input, &self.config.default_owner);
         if self.config.policy.assign_on_claim && parse_todotxt(raw_input, "").owner.is_empty() {
             parsed.owner = String::new();
@@ -863,6 +875,9 @@ views:
             claimed_eval: None,
             receipt: None,
             approval: None,
+            ships_to: ships_to
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             approved_eval: None,
             claimed_eval_inputs: Default::default(),
             check_pinned_at: None,
@@ -996,10 +1011,9 @@ views:
             .unwrap_or(0)
     }
 
-    /// Resolve a task by id (`7`, `tk-7`, `tk-007`) or by a unique fragment of its file name.
-    /// Ids match exactly. A name fragment matching several cards is an error listing them,
-    /// so `tk d smoke` can never close the wrong task.
-    pub fn find_task(&self, query: &str) -> Result<TaskCard> {
+    /// Search only this store for a task matching `query`.
+    /// Returns `Ok(None)` when absent; returns `Err` when a non-id fragment matches multiple cards.
+    fn find_task_in_store(&self, query: &str) -> Result<Option<TaskCard>> {
         let q = query.trim().to_lowercase();
         let digits = q.strip_prefix("tk-").unwrap_or(&q);
         let id_query = digits.parse::<u32>().ok().map(|n| format!("tk-{:03}", n));
@@ -1007,7 +1021,7 @@ views:
         if let Some(id) = &id_query
             && let Some(card) = self.card_by_id_fast(id)
         {
-            return Ok(card);
+            return Ok(Some(card));
         }
         let cards = self.list_store_cards()?;
         if let Some(id) = &id_query {
@@ -1016,7 +1030,7 @@ views:
                 .into_iter()
                 .find(|c| c.meta.id.eq_ignore_ascii_case(id))
             {
-                return Ok(card);
+                return Ok(Some(card));
             }
         } else if !q.is_empty() {
             let mut matches: Vec<TaskCard> = cards
@@ -1030,7 +1044,7 @@ views:
                 .collect();
             match matches.len() {
                 0 => {}
-                1 => return Ok(matches.remove(0)),
+                1 => return Ok(Some(matches.remove(0))),
                 _ => bail!(
                     "'{}' matches {} tasks: {}. Use an id",
                     query,
@@ -1044,13 +1058,49 @@ views:
             }
         }
 
+        Ok(None)
+    }
+
+    /// Resolve a task by id (`7`, `tk-7`, `tk-007`) or by a unique fragment of its file name.
+    /// Ids match exactly. A name fragment matching several cards is an error listing them,
+    /// so `tk d smoke` can never close the wrong task.
+    pub fn find_task(&self, query: &str) -> Result<TaskCard> {
+        if let Some(card) = self.find_task_in_store(query)? {
+            return Ok(card);
+        }
+
+        let mut searched = vec![format!("{} ({})", self.scope, self.tasks_path.display())];
+
         if (self.active_scope == ScopeSelection::Auto || self.active_scope == ScopeSelection::All)
             && let Some(ref peer) = self.peer
         {
-            return peer.find_task(query);
+            if let Some(card) = peer.find_task_in_store(query)? {
+                return Ok(card);
+            }
+            searched.push(format!("{} ({})", peer.scope, peer.tasks_path.display()));
         }
 
-        bail!("Task '{}' not found", query)
+        let hint = match self.active_scope {
+            ScopeSelection::Local => {
+                "Try -G for the global vault, -A for all scopes, or cd into another board."
+            }
+            ScopeSelection::Global => {
+                "If the task is in a repo-local board, cd into that repo or run with -A from inside it."
+            }
+            ScopeSelection::Auto | ScopeSelection::All if searched.len() == 1 => {
+                "If the task is in a repo-local board, cd into that repo (with ./tasks) or run with -A from inside it."
+            }
+            ScopeSelection::Auto | ScopeSelection::All => {
+                "If the task lives in another repo-local board, cd into that repo."
+            }
+        };
+
+        bail!(
+            "Task '{}' not found (searched: {}). {}",
+            query,
+            searched.join(", "),
+            hint
+        )
     }
 
     /// Claim a task -> `in-progress`.
@@ -1329,7 +1379,7 @@ views:
     /// Update properties on a task card (title, priority, owner, due, dod, eval, details).
     /// `new_details` replaces the text between the `# Title` line and the first `## ` section;
     /// like a DoD change, new details invalidate a pending review.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn update_task(
         &self,
         query: &str,
@@ -1340,6 +1390,33 @@ views:
         new_dod: Vec<String>,
         new_eval: Option<String>,
         new_details: Option<String>,
+    ) -> Result<TaskCard> {
+        self.update_task_with_ships_to(
+            query,
+            new_title,
+            new_priority,
+            new_owner,
+            new_due,
+            new_dod,
+            new_eval,
+            new_details,
+            None,
+        )
+    }
+
+    /// Like [`update_task`], with optional `new_ships_to` (`Some("")` clears it).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_task_with_ships_to(
+        &self,
+        query: &str,
+        new_title: Option<String>,
+        new_priority: Option<String>,
+        new_owner: Option<String>,
+        new_due: Option<String>,
+        new_dod: Vec<String>,
+        new_eval: Option<String>,
+        new_details: Option<String>,
+        new_ships_to: Option<String>,
     ) -> Result<TaskCard> {
         let mut card = self.find_task(query)?;
         let _lock = Self::lock_card(Path::new(&card.path))?;
@@ -1462,9 +1539,20 @@ views:
             }
         }
 
+        if let Some(ships_to) = new_ships_to {
+            let trimmed = ships_to.trim().to_string();
+            if trimmed.is_empty() {
+                card.meta.ships_to = None;
+                changes.push("ships_to cleared".to_string());
+            } else {
+                card.meta.ships_to = Some(trimmed.clone());
+                changes.push(format!("ships_to -> '{}'", trimmed));
+            }
+        }
+
         if changes.is_empty() {
             bail!(
-                "No updates specified. Use --title, --priority, --owner, --due, --dod, --eval, or --details"
+                "No updates specified. Use --title, --priority, --owner, --due, --dod, --eval, --details, or --ships-to"
             );
         }
 
