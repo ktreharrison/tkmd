@@ -5,7 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.0] - 2026-12-20
+
+### Added
+- **`[policy] stale_eval_days`** (default `7`, `0` disables; #11): `pending-close` cards whose review receipt (`receipt.submitted_at`) is at least `stale_eval_days` old are flagged with `[stale: Nd]` in `tk ls` and `tk r`, and show a stale-eval warning in `tk show`, `tk r`, and the `tk d` sign-off prompt.
+- **`ships_to` landing target (`tk add --ships-to`, `tk set --ships-to`; #11)**: optional `ships_to` field on task cards recording where the change lands (a git ref like `origin/main`, or a PR/CR URL). Shown in `tk show`, `tk r`, `tk d` sign-off, and MCP `task_list` summaries. For git refs inside a git workspace, checks whether local `HEAD` is an ancestor (`HEAD merged` vs `local HEAD not in ref (unmerged or rebased)`) and prints the ref's latest commit. Updating `ships_to` (`--ships-to ""` clears it) does not invalidate a `pending-close` receipt.
+- `TaskStore::add_task_with_ships_to`, `TaskStore::update_task_with_ships_to`, `receipt::receipt_age_days`, `receipt::stale_eval_days`, and `receipt::describe_ships_to`.
+
+### Changed
+- **`"Task not found"` names every board searched (#12)**: `TaskStore::find_task` lists the searched scopes and paths (`local (<path>)`, `global (<path>)`) and prints a scope-specific hint (`cd`, `-G`, or `-A`).
+- `TaskFrontmatter` has a new public `ships_to: Option<String>` field and `Policy` has a new public `stale_eval_days: u64` field. Code constructing either struct with a literal must include the new field.
 
 ### Fixed
 - **First run with parallel agents no longer fails with "missing field `vault_path`".** When several `tk` processes started at once with no user config, each wrote the default `~/.config/tkmd/config.toml` with a plain write, and another process could read it in between being emptied and written. The default is now written to a unique temporary file and published with a hard link, which never replaces an existing config (where links are unsupported, it is created with `create_new`, and readers wait briefly for an empty file to fill). A process that loses the race uses the config that won, not its own default. It made `concurrent_adds_get_unique_ids` fail now and then (3 of 60 runs before, 0 of 60 after).
