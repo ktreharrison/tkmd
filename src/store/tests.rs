@@ -2681,11 +2681,17 @@ fn test_board_hooks_table_is_dropped_even_when_malformed() {
     let tmp = std::env::temp_dir().join(format!("tkmd-hook-boardcfg-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(tmp.join("tasks")).unwrap();
+    // Escape `\` before embedding the path in a hand-written TOML basic string: on Windows
+    // `tmp.display()` is backslash-separated, and an un-escaped `\U`/`\A`/... reads as an
+    // invalid (or, worse, silently wrong) TOML escape sequence, not a literal backslash. A
+    // no-op on Unix, where paths never contain `\`. Found by this project's own windows-latest
+    // CI run (issues #20/#17's round-7 bug-bash).
+    let toml_vault_path = tmp.display().to_string().replace('\\', "\\\\");
     fs::write(
         tmp.join(".tkmd.toml"),
         format!(
             "mode = \"cli\"\nvault_path = \"{}\"\ntasks_dir = \"tasks\"\ndefault_owner = \"ken\"\n\n[hooks]\non_done = 42\n",
-            tmp.display()
+            toml_vault_path
         ),
     )
     .unwrap();
@@ -2698,7 +2704,7 @@ fn test_board_hooks_table_is_dropped_even_when_malformed() {
         tmp.join(".tkmd.toml"),
         format!(
             "mode = \"cli\"\nvault_path = \"{}\"\ntasks_dir = \"tasks\"\ndefault_owner = \"ken\"\n\n[hooks]\nhook_timeout_secs = 5\n",
-            tmp.display()
+            toml_vault_path
         ),
     )
     .unwrap();
@@ -2710,7 +2716,7 @@ fn test_board_hooks_table_is_dropped_even_when_malformed() {
 
 #[test]
 fn test_hook_paths_are_absolute_and_expanded() {
-    let home = std::env::var("HOME").unwrap();
+    let home = home_dir();
     assert!(hooks::absolute("~/tkmd-not-there").starts_with(&home));
     let here = std::env::current_dir().unwrap().canonicalize().unwrap();
     assert_eq!(hooks::absolute("."), here);
