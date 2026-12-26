@@ -650,3 +650,49 @@ fn task_note_cli_accepts_flags_after_the_text() {
     );
     assert!(!text.contains("-a claude"));
 }
+
+// ---- Round 8 bug-bash: bisecting issue #31's Windows-only stack overflow ----
+//
+// Each probe runs exactly one `tk` invocation and asserts it succeeds. A windows-latest failure
+// on one probe but not the others narrows which code path overflows the stack. These are
+// already-covered, ordinary operations, so they're expected to keep passing on Linux/macOS.
+
+/// Does parsing alone overflow? `--help` never reaches `home_dir()` / `TaskStore::load_with_scope`
+/// -- clap's derive intercepts it and exits before any of our code runs.
+#[test]
+fn windows_bisect_help_only() {
+    let sb = Sandbox::new("bisect-help");
+    let out = sb.tk(&["--help"]);
+    assert!(
+        out.status.success(),
+        "tk --help failed: status={:?} stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Does loading the store and listing (read-only, no write) overflow?
+#[test]
+fn windows_bisect_ls_readonly() {
+    let sb = Sandbox::new("bisect-ls");
+    let out = sb.tk(&["ls", "--json"]);
+    assert!(
+        out.status.success(),
+        "tk ls --json failed: status={:?} stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Does the simplest possible write (`add`, the operation issue #31 names) overflow?
+#[test]
+fn windows_bisect_add_write() {
+    let sb = Sandbox::new("bisect-add");
+    let out = sb.tk(&["add", "p1 bisect probe"]);
+    assert!(
+        out.status.success(),
+        "tk add failed: status={:?} stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
