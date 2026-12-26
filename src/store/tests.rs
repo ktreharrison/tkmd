@@ -3173,3 +3173,43 @@ fn test_init_obsidian_preserves_existing_types_json_keys() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_init_obsidian_creates_types_json_when_missing() {
+    // `.obsidian` already exists (the vault was opened in Obsidian once) but `types.json`
+    // does not -- the first-run case the `existed` flag in `init_workspace` is built to
+    // handle. This is the only obsidian test that does NOT pre-create `types.json`, so it's
+    // the only one where `lock_path_for` sees a path that is not yet a file but does have an
+    // extension (every other test here locks a `types.json` that already exists).
+    let tmp = std::env::temp_dir().join(format!(
+        "tkmd-test-missing-types-json-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    let obs_dir = tmp.join(".obsidian");
+    fs::create_dir_all(&obs_dir).unwrap();
+    let types_path = obs_dir.join("types.json");
+    assert!(
+        !types_path.exists(),
+        "precondition: types.json must not exist yet"
+    );
+
+    TaskStore::init_workspace(
+        "obsidian",
+        tmp.to_str().unwrap(),
+        "test",
+        "bases/tasks.base",
+        "journals/daily",
+        None,
+        true,
+    )
+    .unwrap();
+
+    let merged: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&types_path).unwrap()).unwrap();
+    assert_eq!(merged["types"]["id"], "text");
+    assert_eq!(merged["types"]["status"], "text");
+    assert_eq!(merged["types"]["due"], "date");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
