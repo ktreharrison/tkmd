@@ -8,7 +8,7 @@ mod store;
 mod todotxt;
 
 use ansi::Ansi;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::builder::styling::{AnsiColor, Effects, Styles};
 use clap::{ColorChoice, CommandFactory, Parser, Subcommand};
 use model::{CardScope, TaskCard, TaskStatus};
@@ -1238,6 +1238,38 @@ fn print_review_card_summary(store: &TaskStore, c: &TaskCard) {
     }
 }
 
+/// Entry point for both `tk` and `tkmd`'s `main()`. Runs [`run`] on a thread with an explicit,
+/// generous stack instead of the process's default main-thread stack, then joins it.
+///
+/// Round 8 bug-bash on issue #31: every invocation overflowed the stack on `windows-latest`
+/// (including `--help`, which never reaches store code -- bisected with throwaway CI probes,
+/// see the issue), while an otherwise-identical probe binary with no `Cli::parse()` call passed.
+/// `Cli::parse()` has to build the full derived `Cli`/`Commands` tree (26+ subcommands, several
+/// with a dozen-plus fields) before it can do anything, even print help, and clap's derive macro
+/// expands that into one long builder call chain with no recursion and no loop -- a large but
+/// fixed, finite amount of one-time stack use, not unbounded. Round 7 already measured that this
+/// same call path fits inside Linux's 1 MiB default main-thread stack (artificially shrunk with
+/// `ulimit -s 1024` to match Windows' own 1 MiB default) with no error, so the frame sizes MSVC's
+/// debug build generates for the identical source must be larger than GCC/Clang's for at least
+/// one frame in that chain. 8 MiB matches Linux's typical interactive-shell default (`ulimit -s`)
+/// and leaves ample headroom either way, so every platform gets the same budget instead of
+/// Windows alone running thinner than Linux and macOS for identical code.
+///
+/// shortcut: this gives headroom to whichever frame(s) in `Cli::parse()`'s derive-generated code
+/// are the actual culprit without identifying it/them by name. If a future, much larger
+/// `Commands` enum ever needs more than 8 MiB in one pass, raise this constant rather than
+/// re-diagnosing from scratch; the next person has this comment's evidence as a starting point.
+pub fn main_entry() -> Result<()> {
+    const STACK_SIZE: usize = 8 * 1024 * 1024;
+    std::thread::Builder::new()
+        .name("tk-main".to_string())
+        .stack_size(STACK_SIZE)
+        .spawn(run)
+        .context("failed to spawn tk's worker thread")?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
 pub fn run() -> Result<()> {
     ansi::init_for_stdout();
     let cli = Cli::parse();
@@ -1433,7 +1465,11 @@ pub fn run() -> Result<()> {
                     card.meta.id,
                     color_owner(&card.meta.owner, 9).trim(),
                     sess_info,
-                    card.meta.title
+                    // Render-time backstop (issue #20 / sourcery-finding-11): `card` is loaded
+                    // from disk by `claim_task`, which only sanitizes the new owner, not a
+                    // pre-existing title -- a card written before this sanitization existed, or
+                    // hand-edited outside `tk`, can still carry a raw control byte here.
+                    crate::store::sanitize_text(&card.meta.title)
                 );
             }
         }

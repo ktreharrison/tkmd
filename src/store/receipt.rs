@@ -211,10 +211,20 @@ impl TaskStore {
             {
                 continue;
             }
+            // Keyed with `/` regardless of OS: the eval command that names this file is a shell
+            // command (`sh scripts/check.sh`), always `/`-separated, and this key is persisted
+            // on the card so a pin made on one OS still matches a re-check on another. Windows'
+            // own canonicalize()/strip_prefix() round-trips through `\`, which `to_string_lossy`
+            // would otherwise surface verbatim (found by this project's own windows-latest CI
+            // run, issues #20/#17's round-7 bug-bash).
             let rel = canon
                 .strip_prefix(&root_canon)
-                .map(|r| r.to_string_lossy().to_string())
-                .unwrap_or_else(|_| canon.to_string_lossy().to_string());
+                .map(|r| r.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"))
+                .unwrap_or_else(|_| {
+                    canon
+                        .to_string_lossy()
+                        .replace(std::path::MAIN_SEPARATOR, "/")
+                });
             let Some((pin, bytes)) = hash_file_pin(&canon) else {
                 continue;
             };

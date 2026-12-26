@@ -20,6 +20,10 @@ path = "src/bin/tkmd.rs"
 name = "tk"
 path = "src/bin/tk.rs"
 
+[[bin]]
+name = "tk_bisect_probe"
+path = "src/bin/tk_bisect_probe.rs"
+
 [dependencies]
 anyhow = "1.0"
 chrono = { version = "0.4", features = ["serde"] }

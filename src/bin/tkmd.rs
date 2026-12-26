@@ -1,3 +1,3 @@
 fn main() -> anyhow::Result<()> {
-    tkmd::run()
+    tkmd::main_entry()
 }

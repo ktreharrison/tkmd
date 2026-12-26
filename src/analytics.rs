@@ -1359,11 +1359,7 @@ pub fn render_terminal_gantt(analysis: &CpmAnalysis, term_w: usize) {
         };
 
         let row_label = if label_w >= 22 {
-            let owner_trunc = if t.owner.len() > 6 {
-                &t.owner[..6]
-            } else {
-                &t.owner
-            };
+            let owner_trunc = truncate_vis(&t.owner, 6);
             format!(
                 "{BOLD}{:<7}{RESET} {DIM}@{:<6}{RESET} {:<6}",
                 t.id, owner_trunc, status_short
@@ -1388,14 +1384,7 @@ pub fn render_terminal_gantt(analysis: &CpmAnalysis, term_w: usize) {
         let title_info = if show_title {
             let max_t = term_w.saturating_sub(label_w + bar_w + dur_info.len() + 10);
             if max_t >= 8 {
-                let mut title_sub = t.title.clone();
-                if title_sub.chars().count() > max_t {
-                    title_sub = title_sub
-                        .chars()
-                        .take(max_t.saturating_sub(1))
-                        .collect::<String>()
-                        + "…";
-                }
+                let title_sub = truncate_vis(&t.title, max_t);
                 format!(" {DIM}\"{}\"{RESET}", title_sub)
             } else {
                 String::new()
