@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **`tk ls`/`tk show` no longer pass a raw ESC/BEL byte in a title, owner, or note straight to the terminal (#20).** A task's title/owner/note is sanitized (control bytes stripped) wherever it is written — `tk a`, `tk c -o`, `tk set`, `tk note`, and MCP `task_add`/`task_claim` — so a card can no longer carry a live ANSI/OSC sequence (window-title rewrite, clipboard write, ...) for whoever reads it next.
+- **`tk u` no longer breaks on a resume command that needs shell-style quoting (#21).** It tokenized the stored session string with `str::split_whitespace()`, so a quoted binary path or argument containing a space (the exact shape `AGENTS.md`'s and `docs/design.md`'s own examples use once more than one word is involved) failed with a misleading "No such file or directory". It now respects `'...'`/`"..."` grouping, without handing the string to a shell.
+- **`tk init`'s config rewrite is now atomic (#22).** Rewriting an *existing* `.tkmd.toml`/global config used a plain `fs::write` (truncate then write), so a concurrent `tk ls` could read it mid-write and fail with "missing field `vault_path`" — reproduced at an ~8% hit rate under real concurrent writers. It now writes a temp file and renames it over the target, the same pattern first-time config creation and card writes already use.
+- **`task_cpm` / `tk dep --cpm`'s `critical_path` order is now stable across repeated calls on unchanged data (#19).** Several mutually independent, equal-duration tasks were ordered by a fresh `HashMap`'s randomized iteration order on every call. Tied tasks now sort by task ID.
+- **`tk dep --cpm`/`--json`/`--gantt`/`--aon`/`summary` and MCP `task_cpm` now flag the same cycle `tk dep --dsm` already detects (#15, #17).** A task depending on one `--dsm` would place in a later column previously produced a confident, "zero buffer" schedule with no hint anything was wrong. `CpmAnalysis` gained `has_cycle`/`cycle_edges`, and every human-readable view prepends the same `⚠️ Circular Deadlocks Detected` warning `--dsm` already shows.
+- **An agent harness identified only by `KIRO_SESSION_ID` is now recognized as an agent (#24, narrow fix).** It fell through `detect_env_session_id`'s fixed list, so `[policy] allow_non_tty_yes = true` (meant for non-TTY *human* runners like Raycast) silently also let that harness bypass the human sign-off gate with `-y`, and `tk u` generated an unrunnable resume command for it. `KIRO_SESSION_ID` is added to the list. Whether a hardcoded, enumerated list is the right long-term mechanism is tracked on the issue, not changed here.
+- **`tk d --help`'s `-a`/`--actor` line no longer says "(log context only)" (#16).** Passing an actor that doesn't match the task's owner hard-fails the command; the text now says so, matching `tk r --help`'s wording for the same flag.
+- **`AGENTS.md`'s Step 5 MCP example now calls the MCP tool that actually exists (#14).** It documented `task_review({ ..., notes })`; the live tool is `task_submit_review({ ..., note })` (singular).
+
 ## [0.5.0] - 2026-12-20
 
 ### Added

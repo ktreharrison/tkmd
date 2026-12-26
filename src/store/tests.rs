@@ -65,6 +65,165 @@ fn test_update_task_properties() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+/// Issue #20: a title/owner/note carrying raw ESC/BEL bytes must not reach storage intact —
+/// `tk ls`/`tk show`/`tk h` print these fields verbatim, so a raw control byte there is a live
+/// terminal escape (OSC window-title rewrite, etc.) for whoever reads the card next.
+#[test]
+fn test_control_bytes_are_stripped_from_title_owner_and_note() {
+    let (store, tmp) = hardening_store("controlbytes");
+    let esc = '\u{1b}';
+    let bel = '\u{7}';
+
+    let card = store
+        .add_task(
+            &format!("p2 {esc}]0;PWNED-BY-AGENT{bel}Looks-like-a-normal-task"),
+            None,
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(
+        !card.meta.title.chars().any(|c| c.is_control()),
+        "title still carries a control byte: {:?}",
+        card.meta.title
+    );
+    assert!(
+        card.meta.title.contains("PWNED-BY-AGENT") && card.meta.title.contains("Looks-like"),
+        "sanitizing must strip only the control bytes, not the surrounding text: {:?}",
+        card.meta.title
+    );
+
+    let claimed = store
+        .claim_task(
+            &card.meta.id,
+            &format!("{esc}]0;OWNER-PWNED{bel}evil"),
+            None,
+            false,
+        )
+        .unwrap();
+    assert!(
+        !claimed.meta.owner.chars().any(|c| c.is_control()),
+        "owner still carries a control byte: {:?}",
+        claimed.meta.owner
+    );
+    assert!(claimed.meta.owner.contains("owner-pwned") && claimed.meta.owner.contains("evil"));
+    // The claim's own log line (card body) must carry the same sanitized owner, not a second,
+    // unsanitized copy of the raw argument. The body is legitimately multi-line (each log
+    // entry is its own line), so check for the specific injected bytes, not every control byte.
+    assert!(
+        !claimed.body.chars().any(|c| c == esc || c == bel),
+        "claim body still carries a raw ESC/BEL byte: {:?}",
+        claimed.body
+    );
+    // `log_event`'s JSON escaping already hides a raw control byte *in the .jsonl file bytes*
+    // (serde_json emits `\u001b`, not the live ESC byte), so the real check is on the value
+    // tkmd hands back out once the event is read back and deserialized — that's what `tk h`
+    // actually prints.
+    let claim_event = store
+        .read_events()
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find(|e| e.action == "claimed")
+        .expect("claim event logged");
+    assert!(
+        !claim_event.actor.chars().any(|c| c.is_control()),
+        "logged claim actor still carries a control byte: {:?}",
+        claim_event.actor
+    );
+
+    let noted = store
+        .add_note(
+            &card.meta.id,
+            "agent",
+            &format!("{esc}]0;NOTE-PWNED{bel}safe note"),
+            None,
+        )
+        .unwrap();
+    assert!(
+        !noted.body.chars().any(|c| c == esc || c == bel),
+        "note still carries a raw ESC/BEL byte in the card body: {:?}",
+        noted.body
+    );
+    assert!(noted.body.contains("NOTE-PWNED") && noted.body.contains("safe note"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Issue #22: rewriting an *existing* file (e.g. `tk init` re-run over a config that's already
+/// there) must never let a concurrent reader observe a half-written file. Exercises the
+/// primitive directly — real separate OS processes reproduced this at an ~8% hit rate in the
+/// issue; same-process threads racing tightly on one `rewrite_file_atomically` target make the
+/// same torn-write window easy to hit without the flakiness of spawning real subprocesses.
+#[test]
+fn test_rewrite_file_atomically_never_exposes_a_torn_write() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = std::env::temp_dir().join(format!("tkmd-atomic-rewrite-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let path = tmp.join("config.toml");
+    // Seed it so every rewrite from here on is a genuine overwrite, not a first create.
+    rewrite_file_atomically(&path, &"a".repeat(2000)).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let writer = {
+        let path = path.clone();
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let mut n: u8 = 0;
+            while !stop.load(Ordering::Relaxed) {
+                let ch = (b'a' + (n % 26)) as char;
+                rewrite_file_atomically(&path, &ch.to_string().repeat(2000)).unwrap();
+                n = n.wrapping_add(1);
+            }
+        })
+    };
+
+    let readers: Vec<_> = (0..4)
+        .map(|_| {
+            let path = path.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut reads = 0u32;
+                while !stop.load(Ordering::Relaxed) {
+                    if let Ok(content) = fs::read_to_string(&path) {
+                        reads += 1;
+                        assert_eq!(
+                            content.len(),
+                            2000,
+                            "torn write: got {} bytes",
+                            content.len()
+                        );
+                        let first = content.chars().next().unwrap();
+                        assert!(
+                            content.chars().all(|c| c == first),
+                            "torn write: mixed content {:?}",
+                            &content[..content.len().min(40)]
+                        );
+                    }
+                }
+                reads
+            })
+        })
+        .collect();
+
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    stop.store(true, Ordering::Relaxed);
+    writer.join().unwrap();
+    let total_reads: u32 = readers.into_iter().map(|h| h.join().unwrap()).sum();
+    assert!(
+        total_reads > 50,
+        "too few reads to exercise the race ({}); the race window wasn't tested",
+        total_reads
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
 #[test]
 fn test_concurrent_atomic_writes() {
     let tmp = std::env::temp_dir().join(format!("tkmd-concurrent-{}", std::process::id()));

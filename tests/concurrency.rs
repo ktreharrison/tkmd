@@ -45,6 +45,7 @@ impl Sandbox {
             "OPENCODE_SESSION_ID",
             "PI_SESSION_ID",
             "GEMINI_SESSION_ID",
+            "KIRO_SESSION_ID",
             "AGENT_SESSION_ID",
             "SESSION_ID",
         ] {
@@ -322,6 +323,21 @@ fn non_tty_yes_policy_allows_human_runners_and_blocks_agent_env() {
     assert!(
         !agent_out.status.success(),
         "agent env var must block -y in non-TTY"
+    );
+    assert_eq!(
+        Sandbox::field(&sb.card("tk-001"), "status").as_deref(),
+        Some("pending-close")
+    );
+
+    // Issue #24: a harness not on the original fixed list (here, Kiro Crew's own
+    // `KIRO_SESSION_ID`) must be recognized too, not silently fall through to the human-runner
+    // branch below.
+    let mut kiro_cmd = sb.cmd(&["d", "1", "-y"]);
+    kiro_cmd.env("KIRO_SESSION_ID", "sess-abc123");
+    let kiro_out = kiro_cmd.output().unwrap();
+    assert!(
+        !kiro_out.status.success(),
+        "KIRO_SESSION_ID must block -y in non-TTY, like any other recognized agent session var"
     );
     assert_eq!(
         Sandbox::field(&sb.card("tk-001"), "status").as_deref(),
