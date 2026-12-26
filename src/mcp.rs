@@ -276,7 +276,7 @@ fn handle_message(store: &TaskStore, payload: &str) -> Option<Value> {
 }
 
 /// What an agent needs to pick and route work, without the card body. Empty fields are omitted.
-fn card_summary(c: &crate::model::TaskCard) -> Value {
+pub(crate) fn card_summary(c: &crate::model::TaskCard) -> Value {
     let m = &c.meta;
     let mut v = json!({
         "id": m.id,

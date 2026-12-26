@@ -650,3 +650,63 @@ fn task_note_cli_accepts_flags_after_the_text() {
     );
     assert!(!text.contains("-a claude"));
 }
+
+#[test]
+fn read_commands_emit_valid_json_and_compact_ls() {
+    let sb = Sandbox::new("json-read-cmds");
+    sb.ok(&[
+        "add",
+        "p1",
+        "json test task",
+        "--details",
+        "Long body details should be omitted in compact mode.",
+        "--dod",
+        "item one",
+    ]);
+    sb.ok(&["claim", "1", "-o", "claude", "-s", "sess-1"]);
+    sb.ok(&["review", "1", "-a", "claude", "-n", "ready"]);
+
+    // ls --json --compact omits body and returns compact summary fields
+    let ls_out = sb.ok(&["ls", "--json", "--compact"]);
+    let ls_json: serde_json::Value = serde_json::from_str(&ls_out).expect("valid ls compact json");
+    let arr = ls_json.as_array().expect("ls json is array");
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["id"], "tk-001");
+    assert_eq!(arr[0]["status"], "pending-close");
+    assert!(
+        arr[0].get("body").is_none(),
+        "compact summary must omit body: {ls_json}"
+    );
+
+    // show --json returns full card including body
+    let show_out = sb.ok(&["show", "1", "--json"]);
+    let show_json: serde_json::Value = serde_json::from_str(&show_out).expect("valid show json");
+    assert_eq!(show_json["id"], "tk-001");
+    assert!(
+        show_json["body"]
+            .as_str()
+            .unwrap()
+            .contains("Long body details")
+    );
+
+    // review --json lists pending-close cards
+    let rev_out = sb.ok(&["review", "--json"]);
+    let rev_json: serde_json::Value = serde_json::from_str(&rev_out).expect("valid review json");
+    let rev_arr = rev_json.as_array().expect("review json is array");
+    assert_eq!(rev_arr.len(), 1);
+    assert_eq!(rev_arr[0]["id"], "tk-001");
+
+    // stats --json returns structured telemetry
+    let stats_out = sb.ok(&["stats", "--json"]);
+    let stats_json: serde_json::Value = serde_json::from_str(&stats_out).expect("valid stats json");
+    assert_eq!(stats_json["total"], 1);
+    assert_eq!(stats_json["active_review_wait_count"], 1);
+    assert_eq!(stats_json["completed_review_wait_count"], 0);
+
+    // history --json returns event entries with delta
+    let hist_out = sb.ok(&["history", "1", "--json"]);
+    let hist_json: serde_json::Value = serde_json::from_str(&hist_out).expect("valid history json");
+    let hist_arr = hist_json.as_array().expect("history json is array");
+    assert!(hist_arr.len() >= 3);
+    assert!(hist_arr[0].get("delta").is_some());
+}
