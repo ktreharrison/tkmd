@@ -494,7 +494,12 @@ fn terminal_width() -> usize {
 }
 
 /// Truncate a string to `max_chars` visible characters, adding `…` if truncated.
+/// Also the render-time backstop for issue #20/sourcery-finding-11: every title/owner this
+/// crate prints to a terminal passes through here (directly, or via `color_owner`), so a card
+/// written before this PR, or hand-edited outside `tk`, still can't carry a live control byte
+/// into the terminal — write-time sanitization in `store::mod` only covers tkmd's own writers.
 fn truncate_str(s: &str, max_chars: usize) -> String {
+    let s = &crate::store::sanitize_text(s);
     if max_chars == 0 {
         return String::new();
     }
@@ -522,14 +527,35 @@ fn shell_split(s: &str) -> Vec<String> {
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
         match c {
-            '\'' | '"' => {
+            // No escaping at all inside single quotes (POSIX): every byte up to the next `'`
+            // is literal, including a backslash.
+            '\'' => {
                 in_word = true;
                 for c2 in chars.by_ref() {
-                    if c2 == c {
+                    if c2 == '\'' {
                         break;
                     }
                     cur.push(c2);
                 }
+            }
+            // Inside double quotes, a backslash escapes the next character (so `\"` can sit
+            // inside the quoted string without ending it early -- sourcery: "resume arguments
+            // are split incorrectly").
+            '"' => {
+                in_word = true;
+                while let Some(c2) = chars.next() {
+                    match c2 {
+                        '"' => break,
+                        '\\' => cur.push(chars.next().unwrap_or('\\')),
+                        _ => cur.push(c2),
+                    }
+                }
+            }
+            // A backslash outside any quotes also escapes the next character, so `\ ` is a
+            // literal space rather than a word boundary.
+            '\\' => {
+                in_word = true;
+                cur.push(chars.next().unwrap_or('\\'));
             }
             c if c.is_whitespace() => {
                 if in_word {
@@ -1382,7 +1408,11 @@ pub fn run() -> Result<()> {
                 );
             }
             println!("{DIM}File:       {}{RESET}\n", card.path);
-            println!("{}", card.body);
+            // Render-time backstop (issue #20 / sourcery-finding-11): the body can carry a
+            // detail, DoD item, or note whose write path predates this PR or came from a card
+            // edited outside `tk`, so sanitize here too, not only at each individual writer.
+            // The multiline variant keeps `\n` -- the body is genuinely multi-line markdown.
+            println!("{}", crate::store::sanitize_multiline_text(&card.body));
         }
         Commands::Claim {
             ids,
@@ -3155,6 +3185,36 @@ mod tests {
             vec!["claude".to_string(), "-c".to_string()]
         );
         assert_eq!(shell_split("my-agent-wrapper"), vec!["my-agent-wrapper"]);
+    }
+
+    #[test]
+    fn test_shell_split_handles_escaped_quote_inside_a_quoted_argument() {
+        // sourcery finding: a backslash-escaped quote inside a double-quoted argument must
+        // stay part of that one argument, not end it early.
+        let parts = shell_split(r#"claude -r "session \" id""#);
+        assert_eq!(
+            parts,
+            vec![
+                "claude".to_string(),
+                "-r".to_string(),
+                r#"session " id"#.to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn test_shell_split_handles_unquoted_escaped_space() {
+        // sourcery finding: a bare backslash-escaped space (no quotes at all) must keep both
+        // halves as one argument, not split on the escaped space.
+        let parts = shell_split(r"my-agent -r hello\ world");
+        assert_eq!(
+            parts,
+            vec![
+                "my-agent".to_string(),
+                "-r".to_string(),
+                "hello world".to_string(),
+            ]
+        );
     }
 
     #[test]
