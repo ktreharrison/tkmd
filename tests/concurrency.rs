@@ -650,3 +650,155 @@ fn task_note_cli_accepts_flags_after_the_text() {
     );
     assert!(!text.contains("-a claude"));
 }
+
+// ---- Round 8: angles the existing races (n=12-32) don't reach ----
+//
+// `CardLock::acquire_exclusive` (src/store/lock.rs) implements its exclusive lock as
+// create-lock-unlink-on-drop: a waiter that wakes from `flock()` must re-check that the inode
+// it just locked still matches the path on disk, because the previous holder unlinks the path
+// *before* releasing the flock, and any process can `open(..., O_CREAT)` a fresh inode at that
+// now-vacant path without waiting for anyone. A loser whose check fails goes around the loop
+// again (bounded at 64 attempts) rather than racing straight back in. At n=12-32 contenders this
+// retry loop is essentially never exercised more than once or twice per process; the two tests
+// below push the same lock path far harder than any existing test does, from two different
+// angles, and check the lock file's own on-disk state afterward, not just the resulting cards.
+
+/// New angle: a single batch far above the existing max (32, in `mixed_agent_workload`). All
+/// `tk add` calls serialize on one store-wide lock file (`.lock` in the vault root) for id
+/// allocation, so 100 of them racing on it is a much harder stress test of the unlink/recreate
+/// handoff above than the existing n=16/32 add races, which never see it under real pressure.
+#[test]
+fn high_concurrency_adds_stay_unique_and_leave_no_stale_lock_file() {
+    let sb = Sandbox::new("highn");
+    let n = 100;
+    let outs = sb.race(n, |i| vec!["add".into(), format!("p1 scale task {}", i)]);
+    let failures: Vec<String> = outs
+        .iter()
+        .filter(|o| !o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stderr).to_string())
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "{} of {} adds failed under n={} contention (first failure: {})",
+        failures.len(),
+        n,
+        n,
+        failures.first().cloned().unwrap_or_default()
+    );
+
+    let cards = sb.cards();
+    assert_eq!(
+        cards.len(),
+        n,
+        "expected {} card files, got {}",
+        n,
+        cards.len()
+    );
+    let ids: HashSet<String> = cards
+        .iter()
+        .map(|(_, s)| Sandbox::field(s, "id").unwrap())
+        .collect();
+    assert_eq!(
+        ids.len(),
+        n,
+        "duplicate task ids at n={}: {} unique out of {} cards",
+        n,
+        ids.len(),
+        cards.len()
+    );
+
+    // Every one of the n adds opened, locked and (on success) unlinked the same store-wide
+    // `.lock` file. Once every process has exited, nothing should still be holding or have
+    // abandoned a copy of it: a stale file here means some acquirer's lock was never cleanly
+    // handed off (e.g. it fell through the retry loop without the matching `CardLock` whose
+    // `Drop` unlinks the file).
+    let leftover_locks: Vec<_> = std::fs::read_dir(sb.vault())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|name| name.ends_with(".lock"))
+        .collect();
+    assert!(
+        leftover_locks.is_empty(),
+        "stale lock file(s) left on disk after n={} adds settled: {:?}",
+        n,
+        leftover_locks
+    );
+}
+
+/// New angle: a sustained run of separate bursts rather than one batch. Five successive waves
+/// of 20 concurrent adds (100 total, spread over time instead of one spawn-everything-at-once
+/// call) probe whether each wave's lock handoff and id allocation stay correct *across* waves,
+/// not just within one. A single one-shot batch cannot show a cross-wave defect (e.g. a wave
+/// that starts before the previous wave's lock file is fully gone, or an id counter that skips
+/// or reuses a number once the `tasks/` directory already holds cards from earlier waves).
+#[test]
+fn sustained_add_bursts_never_skip_or_reuse_ids() {
+    let sb = Sandbox::new("sustained");
+    let waves = 5;
+    let per_wave = 20;
+    let total = waves * per_wave;
+
+    let mut failures = 0usize;
+    for w in 0..waves {
+        let outs = sb.race(per_wave, |i| {
+            vec!["add".into(), format!("p1 wave {} task {}", w, i)]
+        });
+        failures += outs.iter().filter(|o| !o.status.success()).count();
+    }
+    assert_eq!(
+        failures, 0,
+        "{} adds failed across {} waves of {} each",
+        failures, waves, per_wave
+    );
+
+    let cards = sb.cards();
+    assert_eq!(
+        cards.len(),
+        total,
+        "expected {} cards after {} waves, got {}",
+        total,
+        waves,
+        cards.len()
+    );
+    let ids: HashSet<String> = cards
+        .iter()
+        .map(|(_, s)| Sandbox::field(s, "id").unwrap())
+        .collect();
+    assert_eq!(
+        ids.len(),
+        total,
+        "duplicate ids across waves: {} unique out of {} cards",
+        ids.len(),
+        cards.len()
+    );
+
+    // Ids must be exactly tk-001..tk-100, contiguous: nothing skipped (a counter that over-reads
+    // its own in-flight siblings) and nothing reused (a counter that under-reads them).
+    let mut nums: Vec<u32> = ids
+        .iter()
+        .filter_map(|id| id.strip_prefix("tk-").and_then(|n| n.parse::<u32>().ok()))
+        .collect();
+    nums.sort_unstable();
+    let expected: Vec<u32> = (1..=total as u32).collect();
+    assert_eq!(
+        nums, expected,
+        "ids are not a contiguous 1..={} run across {} waves",
+        total, waves
+    );
+
+    // Same stale-lock-file check as above, now after repeated create/lock/unlink cycles spread
+    // across five separate waves instead of a single batch.
+    let leftover_locks: Vec<_> = std::fs::read_dir(sb.vault())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|name| name.ends_with(".lock"))
+        .collect();
+    assert!(
+        leftover_locks.is_empty(),
+        "stale lock file(s) left on disk after {} waves: {:?}",
+        waves,
+        leftover_locks
+    );
+}
