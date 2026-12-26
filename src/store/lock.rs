@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
+// SAFETY: Matches the POSIX/BSD/Linux `int flock(int fd, int operation)` libc signature.
 unsafe extern "C" {
     fn flock(fd: i32, operation: i32) -> i32;
 }
@@ -43,6 +44,7 @@ impl CardLock {
                 .open(&lock_path)
                 .with_context(|| format!("Failed to open lock file {:?}", lock_path))?;
 
+            // SAFETY: `file` is a live, owned `File` whose descriptor stays open for this call.
             let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX) };
             if rc != 0 {
                 bail!("Failed to acquire exclusive lock on {:?}", lock_path);
@@ -57,6 +59,7 @@ impl CardLock {
                 return Ok(Self { file, lock_path });
             }
 
+            // SAFETY: `file` is a live, owned `File` whose descriptor stays open for this call.
             unsafe { flock(file.as_raw_fd(), LOCK_UN) };
         }
 
@@ -80,6 +83,7 @@ impl Drop for CardLock {
             let _ = std::fs::remove_file(&self.lock_path);
         }
 
+        // SAFETY: `self.file` is still live and open during `drop()` before field drops run.
         unsafe { flock(self.file.as_raw_fd(), LOCK_UN) };
     }
 }
