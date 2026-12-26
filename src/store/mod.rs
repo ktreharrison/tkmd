@@ -515,14 +515,56 @@ views:
             let obs_dir = root.join(".obsidian");
             if obs_dir.exists() {
                 let types_path = obs_dir.join("types.json");
-                let mut root_json: serde_json::Value = if types_path.exists() {
-                    let raw = fs::read_to_string(&types_path).unwrap_or_else(|_| "{}".to_string());
-                    serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({"types": {}}))
-                } else {
-                    serde_json::json!({"types": {}})
+                let _types_lock = Self::lock_card(&types_path)?;
+                let mut existed = false;
+                let mut root_json: serde_json::Value = match fs::symlink_metadata(&types_path) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() && fs::metadata(&types_path).is_err() {
+                            bail!(
+                                "Existing {:?} is a dangling symlink; refusing to overwrite it",
+                                types_path
+                            );
+                        }
+                        existed = true;
+                        let raw = fs::read_to_string(&types_path)
+                            .with_context(|| format!("Failed to read existing {:?}", types_path))?;
+                        let parsed: serde_json::Value =
+                            serde_json::from_str(&raw).with_context(|| {
+                                format!(
+                                    "Existing {:?} contains invalid JSON; refusing to overwrite it",
+                                    types_path
+                                )
+                            })?;
+                        if !parsed.is_object() {
+                            bail!(
+                                "Existing {:?} is not a JSON object; refusing to overwrite it",
+                                types_path
+                            );
+                        }
+                        if let Some(types_val) = parsed.get("types")
+                            && !types_val.is_object()
+                        {
+                            bail!(
+                                "Existing {:?} has a non-object `types` field; refusing to overwrite it",
+                                types_path
+                            );
+                        }
+                        parsed
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        serde_json::json!({"types": {}})
+                    }
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!("Failed to inspect existing {:?}", types_path)
+                        });
+                    }
                 };
+
+                let mut changed = !existed;
                 if root_json.get("types").is_none() {
                     root_json["types"] = serde_json::json!({});
+                    changed = true;
                 }
                 if let Some(types_obj) = root_json["types"].as_object_mut() {
                     let defaults = [
@@ -538,12 +580,18 @@ views:
                         ("eval_status", "text"),
                     ];
                     for (k, v) in defaults {
-                        types_obj
-                            .entry(k.to_string())
-                            .or_insert_with(|| serde_json::Value::String(v.to_string()));
+                        if !types_obj.contains_key(k) {
+                            types_obj
+                                .insert(k.to_string(), serde_json::Value::String(v.to_string()));
+                            changed = true;
+                        }
                     }
                 }
-                let _ = fs::write(&types_path, serde_json::to_string_pretty(&root_json)?);
+                if changed {
+                    let serialized = serde_json::to_string_pretty(&root_json)?;
+                    rewrite_file_atomically(&types_path, &serialized)
+                        .with_context(|| format!("Failed to write {:?}", types_path))?;
+                }
             }
         }
 
@@ -1687,6 +1735,147 @@ views:
             None,
             &card.meta.title,
         )?;
+        Ok(card)
+    }
+
+    /// Check or uncheck a 1-based DoD checklist item inside `## Definition of Done (DoD)`.
+    pub fn set_dod_item_checked(
+        &self,
+        query: &str,
+        index_1based: usize,
+        checked: bool,
+        actor: &str,
+    ) -> Result<TaskCard> {
+        if index_1based == 0 {
+            bail!("DoD item index must be >= 1");
+        }
+        let found = self.find_task(query)?;
+        let _lock = Self::lock_card(Path::new(&found.path))?;
+        let original_raw = fs::read_to_string(&found.path)
+            .with_context(|| format!("Failed to read task file {:?}", found.path))?;
+        let mut card = Self::read_card(Path::new(&found.path))?;
+        card.scope = found.scope;
+
+        if matches!(card.meta.status, TaskStatus::Done | TaskStatus::Archived) {
+            bail!(
+                "{} is `{}`; DoD items can only be toggled on open tasks",
+                card.meta.id,
+                card.meta.status.as_str()
+            );
+        }
+
+        const HEADER: &str = "## Definition of Done (DoD)";
+        let Some(dod_idx) = card.body.find(HEADER) else {
+            bail!("Task {} has no DoD checklist section", card.meta.id);
+        };
+        let section_start = dod_idx + HEADER.len();
+        let after = &card.body[section_start..];
+        let section_end = after
+            .find("\n## ")
+            .map(|rel| section_start + rel)
+            .unwrap_or(card.body.len());
+
+        let section = &card.body[section_start..section_end];
+        let mut updated_lines: Vec<String> = Vec::new();
+        let mut current_idx = 0usize;
+        let mut matched_text: Option<String> = None;
+
+        for line in section.split('\n') {
+            let trimmed = line.trim_start();
+            let rest = trimmed
+                .strip_prefix("- [ ] ")
+                .or_else(|| trimmed.strip_prefix("- [x] "))
+                .or_else(|| trimmed.strip_prefix("- [X] "));
+            if let Some(item_text) = rest {
+                current_idx += 1;
+                if current_idx == index_1based {
+                    let indent = &line[..line.len() - trimmed.len()];
+                    let mark = if checked { "x" } else { " " };
+                    updated_lines.push(format!("{indent}- [{mark}] {item_text}"));
+                    matched_text = Some(item_text.to_string());
+                    continue;
+                }
+            }
+            updated_lines.push(line.to_string());
+        }
+
+        if matched_text.is_none() {
+            bail!(
+                "DoD item {} out of range (task {} has {} item(s))",
+                index_1based,
+                card.meta.id,
+                current_idx
+            );
+        }
+
+        // Keep frontmatter `dod` checklist state in sync with the body for review summaries/JSON.
+        if let Some(meta_item) = card.meta.dod.get_mut(index_1based - 1) {
+            let plain = meta_item
+                .trim_start()
+                .strip_prefix("[x] ")
+                .or_else(|| meta_item.trim_start().strip_prefix("[X] "))
+                .or_else(|| meta_item.trim_start().strip_prefix("[ ] "))
+                .or_else(|| meta_item.trim_start().strip_prefix("✓ "))
+                .unwrap_or(meta_item.trim_start())
+                .to_string();
+            *meta_item = if checked {
+                format!("[x] {plain}")
+            } else {
+                plain
+            };
+        }
+
+        let from_status = card.meta.status.as_str().to_string();
+        let mut invalidated_review = false;
+        if card.meta.status == TaskStatus::PendingClose {
+            card.meta.status = TaskStatus::InProgress;
+            card.meta.receipt = None;
+            invalidated_review = true;
+        }
+
+        let new_section = updated_lines.join("\n");
+        card.body = format!(
+            "{}{}{}",
+            &card.body[..section_start],
+            new_section,
+            &card.body[section_end..]
+        );
+        let actor = sanitize_text(actor.trim().trim_start_matches('@'));
+        let now_ts = Local::now().format("%Y-%m-%d %H:%M").to_string();
+        let verb = if checked { "checked" } else { "unchecked" };
+        let review_note = if invalidated_review {
+            " (status -> in-progress; review invalidated by DoD change)"
+        } else {
+            ""
+        };
+        card.body = format!(
+            "{}\n- `{}`: DoD #{} {} by `{}`{}",
+            card.body.trim_end(),
+            now_ts,
+            index_1based,
+            verb,
+            actor,
+            review_note
+        );
+        card.meta.updated = Local::now().format("%Y-%m-%d").to_string();
+
+        let target_store = self.owning_peer(&card).unwrap_or(self);
+        target_store.write_card(&card)?;
+
+        let to_status = card.meta.status.as_str().to_string();
+        if let Err(err) = target_store.log_event(
+            &card.meta.id,
+            if checked { "dod-check" } else { "dod-uncheck" },
+            &actor,
+            None,
+            Some(&from_status),
+            &to_status,
+            None,
+            &card.meta.title,
+        ) {
+            let _ = rewrite_file_atomically(Path::new(&card.path), &original_raw);
+            return Err(err);
+        }
         Ok(card)
     }
 
