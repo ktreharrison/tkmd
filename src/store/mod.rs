@@ -151,9 +151,22 @@ fn read_config_file(path: &Path) -> Result<AppConfig> {
     toml::from_str(&raw).with_context(|| format!("Invalid tkmd config {:?}", path))
 }
 
+/// The user's home directory for expanding a leading `~/` in a config path: `$HOME` first (also
+/// covers git-bash/MSYS on Windows, where it's often set too), then `%USERPROFILE%` (Windows'
+/// own name for it). Falls back to "." so a missing home dir degrades to "look here" instead of
+/// panicking -- real gap found by this project's own windows-latest CI run (issues #20/#17's
+/// round-7 bug-bash): every `~/...` expansion in this file only ever checked `HOME`, which
+/// Windows does not set by default, so `~/...` config paths silently resolved against "."
+/// instead of the user's actual profile directory.
+pub(crate) fn home_dir() -> String {
+    std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".to_string())
+}
+
 impl TaskStore {
     pub fn config_file_path() -> PathBuf {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        let home = home_dir();
         let modern = PathBuf::from(&home).join(".config/tkmd/config.toml");
         if modern.is_file() {
             return modern;
@@ -192,7 +205,7 @@ impl TaskStore {
             config.tasks_dir = String::new();
         }
 
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        let home = home_dir();
         let expanded_vault = if config.vault_path.starts_with("~/") {
             format!("{}/{}", home, &config.vault_path[2..])
         } else {
@@ -379,7 +392,7 @@ impl TaskStore {
         is_local: bool,
     ) -> Result<(AppConfig, PathBuf)> {
         let expanded = if let Some(stripped) = target_path.strip_prefix("~/") {
-            let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+            let home = home_dir();
             format!("{}/{}", home, stripped)
         } else {
             target_path.to_string()

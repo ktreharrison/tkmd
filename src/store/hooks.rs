@@ -151,9 +151,9 @@ impl TaskStore {
 /// `path` with a leading `~/` expanded and made absolute against the current directory, so a
 /// hook that runs in the board's root still gets paths that point at the right files.
 pub(crate) fn absolute(path: &str) -> PathBuf {
-    let expanded = match (path.strip_prefix("~/"), std::env::var("HOME")) {
-        (Some(rest), Ok(home)) => PathBuf::from(home).join(rest),
-        _ => PathBuf::from(path),
+    let expanded = match path.strip_prefix("~/") {
+        Some(rest) => PathBuf::from(home_dir()).join(rest),
+        None => PathBuf::from(path),
     };
     let joined = if expanded.is_absolute() {
         expanded

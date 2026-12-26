@@ -88,17 +88,89 @@ impl Drop for CardLock {
     }
 }
 
-/// No-op on non-Unix platforms: concurrent agents are NOT serialized on Windows.
+/// Advisory exclusive lock on non-Unix platforms (Windows), backed by the standard library's
+/// own cross-platform file lock (`File::lock` / `File::unlock`, stable since Rust 1.89): it
+/// resolves to `LockFileEx` on Windows under the hood, so this needs no extra crate. The lock
+/// lives as long as this value, same as the Unix lock above.
 #[cfg(not(unix))]
-pub struct CardLock;
+pub struct CardLock {
+    file: std::fs::File,
+    lock_path: PathBuf,
+}
 
 #[cfg(not(unix))]
 impl CardLock {
+    /// Hidden sibling (`.tk-001-x.lock`), matching the Unix lock's naming so lock files stay
+    /// out of Obsidian and `ls` on every platform.
     pub fn lock_path_for(path: &Path) -> PathBuf {
-        path.with_extension("lock")
+        if path.is_file() || path.extension().is_some() {
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("card");
+            path.with_file_name(format!(".{}.lock", stem))
+        } else {
+            path.join(".lock")
+        }
     }
 
-    pub fn acquire_exclusive(_path: &Path) -> Result<Self> {
-        Ok(Self)
+    /// Unlike the Unix lock, this needs no post-lock identity check (dev/ino there; two
+    /// stable-API attempts here -- a content token, then `creation_time()` -- each broke
+    /// against a different real Windows constraint, both found on windows-latest CI: an
+    /// exclusive `LockFileEx` denies *other handles* read access to the locked range, so a
+    /// second handle can't verify by content; and Windows file timestamps don't tick fast
+    /// enough to tell two generations created within the same instant apart, which is
+    /// exactly what high-contention `add` does to the store-level lock).
+    ///
+    /// Sidesteps identity entirely: `create_new` is atomic on every platform Rust supports
+    /// (`CREATE_NEW` on Windows) -- succeeding means no one else can hold any reference to
+    /// *this* file, so there is nothing to verify. Failing (`AlreadyExists`) means a live
+    /// generation is held by someone else; open it and `lock()` it purely to block
+    /// efficiently until it's released, then retry `create_new` from the top rather than
+    /// trusting that (now unlocked, possibly already-deleted) file -- the lock there is a
+    /// wake-up signal, never permission to proceed.
+    pub fn acquire_exclusive(path: &Path) -> Result<Self> {
+        let lock_path = Self::lock_path_for(path);
+
+        for _ in 0..10_000 {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(file) => {
+                    file.lock().with_context(|| {
+                        format!("Failed to acquire exclusive lock on {:?}", lock_path)
+                    })?;
+                    return Ok(Self { file, lock_path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if let Ok(existing) = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&lock_path)
+                    {
+                        let _ = existing.lock();
+                        let _ = existing.unlock();
+                    }
+                }
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("Failed to open lock file {:?}", lock_path));
+                }
+            }
+        }
+
+        bail!("Failed to stabilize exclusive lock on {:?}", lock_path)
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for CardLock {
+    fn drop(&mut self) {
+        // Safe unconditionally, unlike the Unix lock's verify-then-delete: `self.file` came
+        // from `create_new` succeeding, so nothing else can hold a reference to this exact
+        // generation (see `acquire_exclusive`). Delete while still holding the lock so
+        // 0-byte `.lock` files never accumulate in `tasks/`.
+        let _ = std::fs::remove_file(&self.lock_path);
+        let _ = self.file.unlock();
     }
 }

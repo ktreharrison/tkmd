@@ -217,22 +217,23 @@ impl TaskFrontmatter {
     /// Synthesize the runnable CLI resume command for this task's active agent session.
     /// Falls back to the agent's `--continue` command (e.g. `agy -c`) if the owner is an AI agent without an explicit ID.
     pub fn resume_command(&self) -> Option<String> {
-        if let Some(ref sid) = self.session_id
-            && !sid.trim().is_empty()
-        {
-            if sid.trim().contains(' ') {
-                return Some(sid.trim().to_string());
-            }
-            // Even if current owner is "ken" (e.g. during sign-off), check `sessions` history for which agent owns this `sid`
-            for entry in self.sessions.iter().rev() {
-                if let Some((ag, rest)) = entry.split_once(':')
-                    && rest.contains(sid.trim())
-                {
-                    return agent_resume_cmd(ag.trim(), Some(sid.trim()));
+        if let Some(ref sid) = self.session_id {
+            let clean_sid = crate::store::sanitize_text(sid);
+            if !clean_sid.is_empty() {
+                if clean_sid.contains(' ') {
+                    return Some(clean_sid);
                 }
-            }
-            if let Some(cmd) = agent_resume_cmd(&self.owner, Some(sid.trim())) {
-                return Some(cmd);
+                // Even if current owner is "ken" (e.g. during sign-off), check `sessions` history for which agent owns this `sid`
+                for entry in self.sessions.iter().rev() {
+                    if let Some((ag, rest)) = entry.split_once(':')
+                        && rest.contains(&clean_sid)
+                    {
+                        return agent_resume_cmd(ag.trim(), Some(&clean_sid));
+                    }
+                }
+                if let Some(cmd) = agent_resume_cmd(&self.owner, Some(&clean_sid)) {
+                    return Some(cmd);
+                }
             }
         }
         agent_continue_cmd(&self.owner)
@@ -316,5 +317,46 @@ mod tests {
         assert!(is_human("alice-owner"));
         assert!(is_human("bob-owner"));
         assert!(!is_human("claude"));
+    }
+
+    #[test]
+    fn test_resume_command_sanitizes_control_bytes() {
+        let meta = TaskFrontmatter {
+            id: "tk-001".to_string(),
+            title: "test".to_string(),
+            kind: "task".to_string(),
+            status: TaskStatus::InProgress,
+            priority: "P1".to_string(),
+            owner: "claude".to_string(),
+            topic: vec![],
+            tags: vec![],
+            project: None,
+            due: None,
+            duration: None,
+            session_id: Some("claude -r \x1b[31mevil\x1b[0m".to_string()),
+            blocked_by: vec![],
+            blocks: vec![],
+            sessions: vec![],
+            dod: vec![],
+            eval: None,
+            eval_status: None,
+            claimed_eval: None,
+            claimed_eval_inputs: BTreeMap::new(),
+            check_pinned_at: None,
+            approved_eval: None,
+            approved_eval_inputs: BTreeMap::new(),
+            ships_to: None,
+            receipt: None,
+            approval: None,
+            created: "2026-10-01".to_string(),
+            updated: "2026-10-01".to_string(),
+            _organized: true,
+        };
+        let cmd = meta.resume_command().expect("resume command");
+        assert!(
+            !cmd.contains('\x1b'),
+            "resume_command must not emit raw ESC bytes: {cmd:?}"
+        );
+        assert!(cmd.starts_with("claude -r "));
     }
 }

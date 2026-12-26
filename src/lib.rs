@@ -8,7 +8,7 @@ mod store;
 mod todotxt;
 
 use ansi::Ansi;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::builder::styling::{AnsiColor, Effects, Styles};
 use clap::{ColorChoice, CommandFactory, Parser, Subcommand};
 use model::{CardScope, TaskCard, TaskStatus};
@@ -1236,7 +1236,7 @@ fn print_review_card_summary(store: &TaskStore, c: &TaskCard) {
         color_owner(&c.meta.owner, 9),
         ev_colored,
         stale_tag,
-        c.meta.title,
+        crate::store::sanitize_text(&c.meta.title),
         short_id
     );
     if let Some(days) = stale_days {
@@ -1269,6 +1269,38 @@ fn print_review_card_summary(store: &TaskStore, c: &TaskCard) {
             c.meta.dod.len()
         );
     }
+}
+
+/// Entry point for both `tk` and `tkmd`'s `main()`. Runs [`run`] on a thread with an explicit,
+/// generous stack instead of the process's default main-thread stack, then joins it.
+///
+/// Round 8 bug-bash on issue #31: every invocation overflowed the stack on `windows-latest`
+/// (including `--help`, which never reaches store code -- bisected with throwaway CI probes,
+/// see the issue), while an otherwise-identical probe binary with no `Cli::parse()` call passed.
+/// `Cli::parse()` has to build the full derived `Cli`/`Commands` tree (26+ subcommands, several
+/// with a dozen-plus fields) before it can do anything, even print help, and clap's derive macro
+/// expands that into one long builder call chain with no recursion and no loop -- a large but
+/// fixed, finite amount of one-time stack use, not unbounded. Round 7 already measured that this
+/// same call path fits inside Linux's 1 MiB default main-thread stack (artificially shrunk with
+/// `ulimit -s 1024` to match Windows' own 1 MiB default) with no error, so the frame sizes MSVC's
+/// debug build generates for the identical source must be larger than GCC/Clang's for at least
+/// one frame in that chain. 8 MiB matches Linux's typical interactive-shell default (`ulimit -s`)
+/// and leaves ample headroom either way, so every platform gets the same budget instead of
+/// Windows alone running thinner than Linux and macOS for identical code.
+///
+/// shortcut: this gives headroom to whichever frame(s) in `Cli::parse()`'s derive-generated code
+/// are the actual culprit without identifying it/them by name. If a future, much larger
+/// `Commands` enum ever needs more than 8 MiB in one pass, raise this constant rather than
+/// re-diagnosing from scratch; the next person has this comment's evidence as a starting point.
+pub fn main_entry() -> Result<()> {
+    const STACK_SIZE: usize = 8 * 1024 * 1024;
+    std::thread::Builder::new()
+        .name("tk-main".to_string())
+        .stack_size(STACK_SIZE)
+        .spawn(run)
+        .context("failed to spawn tk's worker thread")?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 pub fn run() -> Result<()> {
@@ -1328,7 +1360,7 @@ pub fn run() -> Result<()> {
                 card.meta.id,
                 color_priority(&card.meta.priority).trim(),
                 color_owner(&card.meta.owner, card.meta.owner.chars().count() + 1),
-                card.meta.title
+                crate::store::sanitize_text(&card.meta.title)
             );
         }
         Commands::Ls {
@@ -1477,7 +1509,11 @@ pub fn run() -> Result<()> {
                     card.meta.id,
                     color_owner(&card.meta.owner, 9).trim(),
                     sess_info,
-                    card.meta.title
+                    // Render-time backstop (issue #20 / sourcery-finding-11): `card` is loaded
+                    // from disk by `claim_task`, which only sanitizes the new owner, not a
+                    // pre-existing title -- a card written before this sanitization existed, or
+                    // hand-edited outside `tk`, can still carry a raw control byte here.
+                    crate::store::sanitize_text(&card.meta.title)
                 );
             }
         }
@@ -1653,12 +1689,16 @@ pub fn run() -> Result<()> {
                     if card.meta.status == TaskStatus::Done {
                         println!(
                             "{GREEN}⚡ Auto-accepted{RESET} {BOLD}{}{RESET} (`done`): its approved eval passed: {}",
-                            card.meta.id, card.meta.title
+                            card.meta.id,
+                            crate::store::sanitize_text(&card.meta.title)
                         );
                     } else {
                         println!(
                             "{PURPLE}🔍 Submitted{RESET} {BOLD}{}{RESET} to `pending-close` ({}){}: {}",
-                            card.meta.id, eval_note, sess_info, card.meta.title
+                            card.meta.id,
+                            eval_note,
+                            sess_info,
+                            crate::store::sanitize_text(&card.meta.title)
                         );
                     }
                 }
@@ -1736,7 +1776,9 @@ pub fn run() -> Result<()> {
             let card = store.add_note(&id, &actor, &text.join(" "), session.as_deref())?;
             println!(
                 "{GREEN}📝 Noted{RESET} on {BOLD}{}{RESET} by `{}`: {}",
-                card.meta.id, actor, card.meta.title
+                card.meta.id,
+                crate::store::sanitize_text(&actor),
+                crate::store::sanitize_text(&card.meta.title)
             );
         }
         Commands::Dod {
@@ -1781,7 +1823,8 @@ pub fn run() -> Result<()> {
             )?;
             println!(
                 "{GREEN}✏️  Updated{RESET} {BOLD}{}{RESET} ({})",
-                card.meta.id, card.meta.title
+                card.meta.id,
+                crate::store::sanitize_text(&card.meta.title)
             );
             println!("   Path: {}", card.path);
         }
@@ -2234,7 +2277,7 @@ pub fn run() -> Result<()> {
                                 format!("{DIM}{:<21}{RESET}", cond_text)
                             };
 
-                            let owner_fmt = format!("@{}", t.owner);
+                            let owner_fmt = format!("@{}", crate::store::sanitize_text(&t.owner));
                             let title_fmt = truncate_str(&t.title, title_w);
                             let es_str = crate::analytics::format_duration_concise(t.early_start);
                             let ef_str = crate::analytics::format_duration_concise(t.early_finish);
@@ -2514,7 +2557,9 @@ pub fn run() -> Result<()> {
                         for c in matching {
                             let is_crit = crit_set.contains(&c.meta.id);
                             let safe_id = c.meta.id.replace('-', "_");
-                            let safe_title = c.meta.title.replace(':', " -").replace('"', "'");
+                            let safe_title = crate::store::sanitize_text(&c.meta.title)
+                                .replace(':', " -")
+                                .replace('"', "'");
                             let start_date = if c.meta.created.is_empty() {
                                 &today
                             } else {
@@ -2620,7 +2665,7 @@ pub fn run() -> Result<()> {
                     };
 
                     let crit_badge = if t.is_critical { " [CRITICAL]" } else { "" };
-                    let safe_title = t.title.replace('"', "'");
+                    let safe_title = crate::store::sanitize_text(&t.title).replace('"', "'");
                     let es_str = crate::analytics::format_duration_concise(t.early_start);
                     let ef_str = crate::analytics::format_duration_concise(t.early_finish);
                     println!(
@@ -2633,7 +2678,7 @@ pub fn run() -> Result<()> {
                         es_str,
                         ef_str,
                         t.buffer_display,
-                        t.owner,
+                        crate::store::sanitize_text(&t.owner),
                         t.status,
                         class_tag
                     );
@@ -2714,7 +2759,8 @@ pub fn run() -> Result<()> {
                     let safe_id = nid.replace('-', "_");
                     if let Ok(c) = store.find_task(nid) {
                         let status_str = c.meta.status.as_str();
-                        let safe_title = c.meta.title.replace('"', "'");
+                        let safe_title =
+                            crate::store::sanitize_text(&c.meta.title).replace('"', "'");
                         let class_tag = match c.meta.status {
                             TaskStatus::Ready => ":::ready",
                             TaskStatus::InProgress => ":::inprogress",
@@ -2810,7 +2856,7 @@ pub fn run() -> Result<()> {
                         err,
                         "  {BOLD}{}{RESET} {}: `{}`",
                         c.meta.id,
-                        c.meta.title,
+                        crate::store::sanitize_text(&c.meta.title),
                         c.meta
                             .eval
                             .as_deref()
@@ -2898,7 +2944,11 @@ pub fn run() -> Result<()> {
                         for c in in_prog {
                             println!(
                                 "  - {} (@{}): {} -> Run `tk eval {}` and `tk r {} -n \"summary\"` when ready for sign-off.",
-                                c.meta.id, c.meta.owner, c.meta.title, c.meta.id, c.meta.id
+                                c.meta.id,
+                                crate::store::sanitize_text(&c.meta.owner),
+                                crate::store::sanitize_text(&c.meta.title),
+                                c.meta.id,
+                                c.meta.id
                             );
                         }
                     }
@@ -2926,9 +2976,9 @@ pub fn run() -> Result<()> {
                                 c.meta.id,
                                 c.meta.priority,
                                 c.meta.status.as_str(),
-                                c.meta.owner,
+                                crate::store::sanitize_text(&c.meta.owner),
                                 sess,
-                                c.meta.title
+                                crate::store::sanitize_text(&c.meta.title)
                             );
                         }
                     }
@@ -2962,7 +3012,13 @@ pub fn run() -> Result<()> {
                     .unwrap_or_default();
                 println!(
                     "{}{}{} {} @{}{}{}",
-                    done_prefix, pri, c.meta.created, c.meta.title, c.meta.owner, proj, due
+                    done_prefix,
+                    pri,
+                    c.meta.created,
+                    crate::store::sanitize_text(&c.meta.title),
+                    crate::store::sanitize_text(&c.meta.owner),
+                    proj,
+                    due
                 );
             }
         }
@@ -3049,7 +3105,7 @@ fn render_dependency_tree(
                     println!(
                         "    └── {DIM}{}{RESET} [{}] ({})",
                         b_card.meta.id,
-                        b_card.meta.title,
+                        crate::store::sanitize_text(&b_card.meta.title),
                         color_status(&b_card.meta.status).trim()
                     );
                 }
@@ -3091,7 +3147,9 @@ fn done_targets(store: &TaskStore, ids: &[String], pending: bool) -> Result<Vec<
                 } else if c.meta.status == TaskStatus::PendingClose {
                     eprintln!(
                         "warning: skipped global {} ({}): a local task has the same id. Close it with `tk d -G {}`",
-                        c.meta.id, c.meta.title, c.meta.id
+                        c.meta.id,
+                        crate::store::sanitize_text(&c.meta.title),
+                        c.meta.id
                     );
                 }
             }
@@ -3139,8 +3197,8 @@ fn cli_approval(store: &TaskStore, cards: &[TaskCard], yes: bool) -> Result<Appr
             err,
             "  {BOLD}{}{RESET} {} (@{}, {})",
             card.meta.id,
-            card.meta.title,
-            card.meta.owner,
+            crate::store::sanitize_text(&card.meta.title),
+            crate::store::sanitize_text(&card.meta.owner),
             card.meta.status.as_str()
         )?;
         let owning = store.owning_peer(card).unwrap_or(store);
@@ -3243,15 +3301,16 @@ fn confirm(question: &str) -> Result<bool> {
 /// Message for `tk done`. Says `Completed` only when the card is actually done.
 /// Agent completions stop at `pending-close` and wait for human sign-off.
 fn done_message(status: &TaskStatus, id: &str, title: &str) -> String {
+    let safe_title = crate::store::sanitize_text(title);
     if *status == TaskStatus::Done {
         format!(
             "{GREEN}✅ Completed{RESET} {BOLD}{}{RESET} ({}).",
-            id, title
+            id, safe_title
         )
     } else {
         format!(
             "{PURPLE}🔍 Submitted{RESET} {BOLD}{}{RESET} to `pending-close`: {}. Human sign-off is next.",
-            id, title
+            id, safe_title
         )
     }
 }
