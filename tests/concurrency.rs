@@ -710,3 +710,26 @@ fn read_commands_emit_valid_json_and_compact_ls() {
     assert!(hist_arr.len() >= 3);
     assert!(hist_arr[0].get("delta").is_some());
 }
+
+#[test]
+fn dod_check_cli_toggles_individual_items() {
+    let sb = Sandbox::new("dod-cli");
+    sb.ok(&[
+        "add",
+        "p1",
+        "dod toggle task",
+        "--dod",
+        "first criterion",
+        "--dod",
+        "second criterion",
+    ]);
+
+    sb.ok(&["dod", "1", "1", "-a", "claude"]);
+    let (_, text) = sb.cards().into_iter().next().unwrap();
+    assert!(text.contains("- [x] first criterion"), "card:\n{text}");
+    assert!(text.contains("- [ ] second criterion"), "card:\n{text}");
+
+    sb.ok(&["check", "1", "1", "--uncheck", "-a", "claude"]);
+    let (_, text2) = sb.cards().into_iter().next().unwrap();
+    assert!(text2.contains("- [ ] first criterion"), "card:\n{text2}");
+}

@@ -231,6 +231,20 @@ fn handle_message(store: &TaskStore, payload: &str) -> Option<Value> {
                         }
                     },
                     {
+                        "name": "task_dod_check",
+                        "description": "Check or uncheck an individual Definition of Done (DoD) item by its 1-based index.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string", "description": "Task ID (e.g. tk-001)" },
+                                "index": { "type": "integer", "minimum": 1, "description": "1-based DoD item index" },
+                                "checked": { "type": "boolean", "description": "Whether the item is checked (default: true)" },
+                                "actor": { "type": "string", "description": "Who is updating the DoD item (default: agent)" }
+                            },
+                            "required": ["id", "index"]
+                        }
+                    },
+                    {
                         "name": "task_cpm",
                         "description": "Calculate Critical Path Method (CPM) metrics (ES, EF, LS, LF, Buffer, project duration, critical path) for active tasks without diagrams.",
                         "inputSchema": {
@@ -445,6 +459,29 @@ fn handle_tool_call(store: &TaskStore, name: &str, args: &Value) -> Result<Strin
             let note = args.get("note").and_then(|v| v.as_str());
             let card = store.complete_task(id, actor, note)?;
             Ok(serde_json::to_string_pretty(&card)?)
+        }
+        "task_dod_check" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let index = args
+                .get("index")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| anyhow::anyhow!("index must be a positive integer"))?
+                as usize;
+            let checked = args
+                .get("checked")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let actor = args
+                .get("actor")
+                .and_then(|v| v.as_str())
+                .unwrap_or("agent");
+            let card = store.set_dod_item_checked(id, index, checked, actor)?;
+            Ok(serde_json::to_string_pretty(&json!({
+                "id": card.meta.id,
+                "index": index,
+                "checked": checked,
+                "card": card
+            }))?)
         }
         "task_cpm" => {
             let cards = store.list_all()?;
@@ -690,6 +727,65 @@ mod tests {
                 r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
             )
             .is_none()
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_mcp_task_dod_check() {
+        let (store, tmp) = setup_test_store("dod-check");
+        store
+            .add_task(
+                "p1 test dod",
+                None,
+                vec!["First item".into(), "Second item".into()],
+                None,
+                None,
+            )
+            .unwrap();
+
+        let checked = handle_tool_call(
+            &store,
+            "task_dod_check",
+            &json!({"id": "tk-001", "index": 2, "actor": "claude"}),
+        )
+        .unwrap();
+        let val: Value = serde_json::from_str(&checked).unwrap();
+        assert_eq!(val["checked"], true);
+        let body = val["card"]["body"].as_str().unwrap();
+        assert!(body.contains("- [ ] First item"), "body: {body}");
+        assert!(body.contains("- [x] Second item"), "body: {body}");
+
+        let unchecked = handle_tool_call(
+            &store,
+            "task_dod_check",
+            &json!({"id": "tk-001", "index": 2, "checked": false, "actor": "claude"}),
+        )
+        .unwrap();
+        let val2: Value = serde_json::from_str(&unchecked).unwrap();
+        assert_eq!(val2["checked"], false);
+        assert!(
+            val2["card"]["body"]
+                .as_str()
+                .unwrap()
+                .contains("- [ ] Second item")
+        );
+
+        assert!(
+            handle_tool_call(
+                &store,
+                "task_dod_check",
+                &json!({"id": "tk-001", "index": 0})
+            )
+            .is_err()
+        );
+        assert!(
+            handle_tool_call(
+                &store,
+                "task_dod_check",
+                &json!({"id": "tk-001", "index": 3})
+            )
+            .is_err()
         );
         let _ = fs::remove_dir_all(&tmp);
     }

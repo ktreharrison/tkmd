@@ -1677,6 +1677,101 @@ views:
         Ok(card)
     }
 
+    /// Check or uncheck a 1-based DoD checklist item inside `## Definition of Done (DoD)`.
+    pub fn set_dod_item_checked(
+        &self,
+        query: &str,
+        index_1based: usize,
+        checked: bool,
+        actor: &str,
+    ) -> Result<TaskCard> {
+        if index_1based == 0 {
+            bail!("DoD item index must be >= 1");
+        }
+        let found = self.find_task(query)?;
+        let _lock = Self::lock_card(Path::new(&found.path))?;
+        let mut card = Self::read_card(Path::new(&found.path))?;
+        card.scope = found.scope;
+
+        const HEADER: &str = "## Definition of Done (DoD)";
+        let Some(dod_idx) = card.body.find(HEADER) else {
+            bail!("Task {} has no DoD checklist section", card.meta.id);
+        };
+        let section_start = dod_idx + HEADER.len();
+        let after = &card.body[section_start..];
+        let section_end = after
+            .find("\n## ")
+            .map(|rel| section_start + rel)
+            .unwrap_or(card.body.len());
+
+        let section = &card.body[section_start..section_end];
+        let mut updated_lines: Vec<String> = Vec::new();
+        let mut current_idx = 0usize;
+        let mut matched_text: Option<String> = None;
+
+        for line in section.split('\n') {
+            let trimmed = line.trim_start();
+            let rest = trimmed
+                .strip_prefix("- [ ] ")
+                .or_else(|| trimmed.strip_prefix("- [x] "))
+                .or_else(|| trimmed.strip_prefix("- [X] "));
+            if let Some(item_text) = rest {
+                current_idx += 1;
+                if current_idx == index_1based {
+                    let indent = &line[..line.len() - trimmed.len()];
+                    let mark = if checked { "x" } else { " " };
+                    updated_lines.push(format!("{indent}- [{mark}] {item_text}"));
+                    matched_text = Some(item_text.to_string());
+                    continue;
+                }
+            }
+            updated_lines.push(line.to_string());
+        }
+
+        if matched_text.is_none() {
+            bail!(
+                "DoD item {} out of range (task {} has {} item(s))",
+                index_1based,
+                card.meta.id,
+                current_idx
+            );
+        }
+
+        let new_section = updated_lines.join("\n");
+        card.body = format!(
+            "{}{}{}",
+            &card.body[..section_start],
+            new_section,
+            &card.body[section_end..]
+        );
+        let actor = sanitize_text(actor.trim().trim_start_matches('@'));
+        let now_ts = Local::now().format("%Y-%m-%d %H:%M").to_string();
+        let verb = if checked { "checked" } else { "unchecked" };
+        card.body = format!(
+            "{}\n- `{}`: DoD #{} {} by `{}`",
+            card.body.trim_end(),
+            now_ts,
+            index_1based,
+            verb,
+            actor
+        );
+        card.meta.updated = Local::now().format("%Y-%m-%d").to_string();
+        self.write_card(&card)?;
+
+        let status = card.meta.status.as_str().to_string();
+        self.log_event(
+            &card.meta.id,
+            if checked { "dod-check" } else { "dod-uncheck" },
+            &actor,
+            None,
+            Some(&status),
+            &status,
+            None,
+            &card.meta.title,
+        )?;
+        Ok(card)
+    }
+
     /// Add dependency: `dependent_id` will be blocked by `blocker_ids`.
     pub fn add_dependency(&self, dependent_id: &str, blocker_ids: &[String]) -> Result<TaskCard> {
         // One graph-wide lock: validation and every card write happen as one transaction, so
