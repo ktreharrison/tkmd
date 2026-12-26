@@ -95,7 +95,7 @@ Once `--eval` passes and all `--dod` items are fulfilled:
 ```bash
 tk r 1 -a <agent-name> -s "<session-id>" -n "Implemented auth middleware. Tests pass in [[specs/auth-summary]]."
 ```
-*(MCP equivalent: `task_review({ id: "tk-001", actor: "<agent-name>", notes: "..." })`)*
+*(MCP equivalent: `task_submit_review({ id: "tk-001", actor: "<agent-name>", note: "..." })`)*
 
 > [!CAUTION]
 > Do not attempt to run `tk d` or `task_complete`. Non-human actors are intercepted by `tkmd`'s guardrail hook and routed to `pending-close`.

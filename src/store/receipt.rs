@@ -404,7 +404,7 @@ impl TaskStore {
             eval_inputs,
             check_changed,
             eval_result: if has_eval(&card) { "passed" } else { "no-eval" }.to_string(),
-            submitted_by: actor.to_string(),
+            submitted_by: crate::store::sanitize_text(actor),
             submitted_at: Local::now().to_rfc3339(),
         });
         let approved_matches =
@@ -420,7 +420,9 @@ impl TaskStore {
         card.meta.status = TaskStatus::PendingClose;
         card.meta.updated = Local::now().format("%Y-%m-%d").to_string();
         let suffix = match note {
-            Some(n) if !n.trim().is_empty() => format!(" — {}", n.trim()),
+            Some(n) if !n.trim().is_empty() => {
+                format!(" — {}", crate::store::sanitize_text(n.trim()))
+            }
             _ => String::new(),
         };
         let session_note = card
@@ -432,7 +434,7 @@ impl TaskStore {
             "{}\n- `{}`: Submitted for `pending-close` review by `{}` 🔍{}{}.",
             card.body.trim_end(),
             now_ts,
-            actor,
+            crate::store::sanitize_text(actor),
             session_note,
             suffix
         );
@@ -769,13 +771,15 @@ impl TaskStore {
         // Check off DoD items in body when completed
         card.body = card.body.replace("- [ ] ", "- [x] ");
         let summary_suffix = match note {
-            Some(n) if !n.trim().is_empty() => format!(" — {}", n.trim()),
+            Some(n) if !n.trim().is_empty() => {
+                format!(" — {}", crate::store::sanitize_text(n.trim()))
+            }
             _ => String::new(),
         };
         let via = if actor.eq_ignore_ascii_case(&owner) {
             String::new()
         } else {
-            format!(" (requested as `{}`)", actor)
+            format!(" (requested as `{}`)", crate::store::sanitize_text(actor))
         };
         card.body = format!(
             "{}\n- `{}`: Completed (`done`) by `{}`, approval `{}`{} ✅{}.",

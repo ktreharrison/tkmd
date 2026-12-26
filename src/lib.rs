@@ -203,8 +203,9 @@ enum Commands {
         /// Accept a check (eval command or its script) that changed since the task was claimed
         #[arg(long)]
         accept_changed_eval: bool,
-        /// Who is asking to close the task (log context only). Approval comes from a person at an
-        /// interactive terminal.
+        /// Who is asking to close the task (default: your configured owner). Must match the
+        /// task's current owner or the command is refused; approval still comes from a person
+        /// at an interactive terminal.
         #[arg(short, long)]
         actor: Option<String>,
         /// Optional completion note or [[wikilink]]
@@ -493,7 +494,12 @@ fn terminal_width() -> usize {
 }
 
 /// Truncate a string to `max_chars` visible characters, adding `…` if truncated.
+/// Also the render-time backstop for issue #20/sourcery-finding-11: every title/owner this
+/// crate prints to a terminal passes through here (directly, or via `color_owner`), so a card
+/// written before this PR, or hand-edited outside `tk`, still can't carry a live control byte
+/// into the terminal — write-time sanitization in `store::mod` only covers tkmd's own writers.
 fn truncate_str(s: &str, max_chars: usize) -> String {
+    let s = &crate::store::sanitize_text(s);
     if max_chars == 0 {
         return String::new();
     }
@@ -507,6 +513,84 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
         out.push('…');
         out
     }
+}
+
+/// Split a stored resume command into a binary plus its arguments, honoring `'...'`/`"..."`
+/// grouping so an argument or path containing a space round-trips through `tk c -s "..."` and
+/// back out through `tk u` (issue #21). This only tokenizes the string into words; it never
+/// hands it to a shell, so a metacharacter in an agent-supplied session string — later run by a
+/// human via `tk u` — stays literal argument text instead of being interpreted.
+fn shell_split(s: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            // No escaping at all inside single quotes (POSIX): every byte up to the next `'`
+            // is literal, including a backslash.
+            '\'' => {
+                in_word = true;
+                for c2 in chars.by_ref() {
+                    if c2 == '\'' {
+                        break;
+                    }
+                    cur.push(c2);
+                }
+            }
+            // Inside double quotes, a backslash escapes the next character (so `\"` can sit
+            // inside the quoted string without ending it early -- sourcery: "resume arguments
+            // are split incorrectly").
+            '"' => {
+                in_word = true;
+                while let Some(c2) = chars.next() {
+                    match c2 {
+                        '"' => break,
+                        '\\' => cur.push(chars.next().unwrap_or('\\')),
+                        _ => cur.push(c2),
+                    }
+                }
+            }
+            // A backslash outside any quotes also escapes the next character, so `\ ` is a
+            // literal space rather than a word boundary.
+            '\\' => {
+                in_word = true;
+                cur.push(chars.next().unwrap_or('\\'));
+            }
+            c if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+            }
+            c => {
+                in_word = true;
+                cur.push(c);
+            }
+        }
+    }
+    if in_word {
+        words.push(cur);
+    }
+    words
+}
+
+/// Prepend the same cycle warning `tk dep --dsm` already prints, to any human-readable view
+/// built from `compute_cpm`'s schedule (issues #15, #17): a CPM schedule is mathematically
+/// undefined on a graph `--dsm` would flag as circular, so every such view says so now, not
+/// only `--dsm`. `--json`/MCP consumers get the same signal via `has_cycle`/`cycle_edges`
+/// without this (printing here would corrupt their JSON output).
+fn print_cycle_warning_if_any(analysis: &crate::analytics::CpmAnalysis) {
+    if !analysis.has_cycle {
+        return;
+    }
+    println!(
+        "  {RED}⚠️  Circular Deadlocks Detected (Task waits on a later task):{RESET} this schedule is mathematically undefined."
+    );
+    for edge in &analysis.cycle_edges {
+        println!("    • {}", edge);
+    }
+    println!();
 }
 
 fn color_priority(pri: &str) -> String {
@@ -1324,7 +1408,11 @@ pub fn run() -> Result<()> {
                 );
             }
             println!("{DIM}File:       {}{RESET}\n", card.path);
-            println!("{}", card.body);
+            // Render-time backstop (issue #20 / sourcery-finding-11): the body can carry a
+            // detail, DoD item, or note whose write path predates this PR or came from a card
+            // edited outside `tk`, so sanitize here too, not only at each individual writer.
+            // The multiline variant keeps `\n` -- the body is genuinely multi-line markdown.
+            println!("{}", crate::store::sanitize_multiline_text(&card.body));
         }
         Commands::Claim {
             ids,
@@ -1410,7 +1498,7 @@ pub fn run() -> Result<()> {
                     "{AQUA}↻ Launching agent session for {BOLD}{}{RESET}{AQUA} -> `{}`{RESET}",
                     card.meta.id, cmd_str
                 );
-                let parts: Vec<&str> = cmd_str.split_whitespace().collect();
+                let parts = shell_split(&cmd_str);
                 if let Some((bin, args)) = parts.split_first() {
                     Command::new(bin).args(args).status()?;
                 }
@@ -1985,6 +2073,7 @@ pub fn run() -> Result<()> {
             if is_summary && !is_cpm && !is_json {
                 let all_cards = store.list_all()?;
                 let analysis = crate::analytics::compute_cpm(&all_cards);
+                print_cycle_warning_if_any(&analysis);
                 if is_short && !is_long {
                     println!("\n{BOLD}📋 SCHEDULE SUMMARY (SHORT){RESET}");
                     println!("{}\n", analysis.summary_short);
@@ -1999,6 +2088,7 @@ pub fn run() -> Result<()> {
                 if is_json {
                     crate::analytics::print_json_value(&analysis, color)?;
                 } else {
+                    print_cycle_warning_if_any(&analysis);
                     let term_w = terminal_width();
                     println!("\n{BOLD}🎯 CRITICAL PATH & SCHEDULE ANALYSIS (CPM){RESET}");
                     println!(
@@ -2278,12 +2368,14 @@ pub fn run() -> Result<()> {
             } else if is_timeline {
                 let all_cards = store.list_all()?;
                 let analysis = crate::analytics::compute_cpm(&all_cards);
+                print_cycle_warning_if_any(&analysis);
                 let term_w = terminal_width();
                 crate::analytics::render_terminal_gantt(&analysis, term_w);
             } else if is_gantt {
                 let all_cards = store.list_all()?;
                 let today = chrono::Local::now().format("%Y-%m-%d").to_string();
                 let analysis = crate::analytics::compute_cpm(&all_cards);
+                print_cycle_warning_if_any(&analysis);
                 let crit_set: std::collections::HashSet<_> =
                     analysis.critical_path.into_iter().collect();
 
@@ -2368,11 +2460,13 @@ pub fn run() -> Result<()> {
             } else if is_network {
                 let all_cards = store.list_all()?;
                 let analysis = crate::analytics::compute_cpm(&all_cards);
+                print_cycle_warning_if_any(&analysis);
                 let term_w = terminal_width();
                 crate::analytics::render_terminal_aon(&analysis, term_w, project.as_deref());
             } else if is_aon {
                 let all_cards = store.list_all()?;
                 let analysis = crate::analytics::compute_cpm(&all_cards);
+                print_cycle_warning_if_any(&analysis);
 
                 println!("```mermaid");
                 println!("graph LR");
@@ -3067,6 +3161,75 @@ mod tests {
         assert!(!msg.contains("Submitted"));
         // The daily note is reported only when it is written (CLI-mode boards keep none).
         assert!(!msg.contains("Daily Note"));
+    }
+
+    #[test]
+    fn test_shell_split_handles_quoted_path_with_spaces() {
+        // issue #21 repro: a quoted binary path containing a space, plus trailing args.
+        let parts = shell_split(r#""/tmp/bin with spaces/fake-agent" -r my-session-id"#);
+        assert_eq!(
+            parts,
+            vec![
+                "/tmp/bin with spaces/fake-agent".to_string(),
+                "-r".to_string(),
+                "my-session-id".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_shell_split_single_word_unchanged() {
+        // The common case (`claude -c`, `agy --conversation X`) keeps working exactly as before.
+        assert_eq!(
+            shell_split("claude -c"),
+            vec!["claude".to_string(), "-c".to_string()]
+        );
+        assert_eq!(shell_split("my-agent-wrapper"), vec!["my-agent-wrapper"]);
+    }
+
+    #[test]
+    fn test_shell_split_handles_escaped_quote_inside_a_quoted_argument() {
+        // sourcery finding: a backslash-escaped quote inside a double-quoted argument must
+        // stay part of that one argument, not end it early.
+        let parts = shell_split(r#"claude -r "session \" id""#);
+        assert_eq!(
+            parts,
+            vec![
+                "claude".to_string(),
+                "-r".to_string(),
+                r#"session " id"#.to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn test_shell_split_handles_unquoted_escaped_space() {
+        // sourcery finding: a bare backslash-escaped space (no quotes at all) must keep both
+        // halves as one argument, not split on the escaped space.
+        let parts = shell_split(r"my-agent -r hello\ world");
+        assert_eq!(
+            parts,
+            vec![
+                "my-agent".to_string(),
+                "-r".to_string(),
+                "hello world".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_shell_split_single_quotes_and_metacharacters_stay_literal() {
+        // A session string is agent-supplied and later executed by a human via `tk u`; it must
+        // never be handed to a shell, so `;`/`$()`/backticks stay inert literal argument text.
+        let parts = shell_split(r#"hermes -r 'session; rm -rf ~'"#);
+        assert_eq!(
+            parts,
+            vec![
+                "hermes".to_string(),
+                "-r".to_string(),
+                "session; rm -rf ~".to_string(),
+            ]
+        );
     }
 
     #[test]

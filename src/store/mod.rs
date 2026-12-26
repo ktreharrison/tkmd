@@ -91,6 +91,52 @@ fn publish_new_file(path: &Path, contents: &str) -> std::io::Result<Published> {
     }
 }
 
+/// Replace an existing file's contents atomically: write a temp file in the same directory,
+/// then rename it over `path`. `rename` replaces the destination in one step, so a concurrent
+/// reader always sees either the complete old file or the complete new one, never the
+/// half-written state a plain `fs::write` (open + truncate + write) can leave behind (issue #22).
+fn rewrite_file_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    // Write through a symlink at `path` rather than replacing the link itself: `rename`
+    // repoints whatever directory entry it is given, so without resolving first, a symlinked
+    // config (a common dotfiles setup) would have the symlink replaced by a plain file,
+    // leaving the real target untouched (sourcery: "config symlinks are replaced").
+    let real_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp = real_path.with_extension(format!(
+        "toml.tmp-{}-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed),
+        nanos
+    ));
+    let written = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(contents.as_bytes()));
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    // Carry over the existing file's permissions (e.g. a hardened 0600) instead of letting the
+    // fresh temp file's umask-derived mode win after the rename (sourcery: "private config
+    // becomes readable"). Best effort: a failure here still lets the write through.
+    if let Ok(meta) = fs::metadata(&real_path) {
+        let _ = fs::set_permissions(&tmp, meta.permissions());
+    }
+    let renamed = fs::rename(&tmp, &real_path);
+    if renamed.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    renamed
+}
+
 /// Read and parse a config file. An empty file is one another process is still creating
 /// (see [`publish_new_file`]), so wait briefly for its contents before parsing.
 fn read_config_file(path: &Path) -> Result<AppConfig> {
@@ -517,7 +563,7 @@ views:
         if let Some(parent) = cfg_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&cfg_path, toml::to_string_pretty(&cfg)?)?;
+        rewrite_file_atomically(&cfg_path, &toml::to_string_pretty(&cfg)?)?;
 
         Ok((cfg, cfg_path))
     }
@@ -780,6 +826,7 @@ views:
             "OPENCODE_SESSION_ID",
             "PI_SESSION_ID",
             "GEMINI_SESSION_ID",
+            "KIRO_SESSION_ID",
             "AGENT_SESSION_ID",
             "SESSION_ID",
         ] {
@@ -817,6 +864,8 @@ views:
         if self.config.policy.assign_on_claim && parse_todotxt(raw_input, "").owner.is_empty() {
             parsed.owner = String::new();
         }
+        parsed.title = sanitize_text(&parsed.title);
+        parsed.owner = sanitize_text(&parsed.owner);
         if parsed.title.is_empty() {
             bail!("Task title cannot be empty");
         }
@@ -891,12 +940,13 @@ views:
         if let Some(d) = details
             && !d.trim().is_empty()
         {
-            sections.push_str(&format!("\n{}\n", d.trim()));
+            // Multiline variant: details is free-form, often multi-paragraph, text.
+            sections.push_str(&format!("\n{}\n", sanitize_multiline_text(d.trim())));
         }
         if !dod.is_empty() {
             sections.push_str("\n## Definition of Done (DoD)\n");
             for item in &dod {
-                sections.push_str(&format!("- [ ] {}\n", item));
+                sections.push_str(&format!("- [ ] {}\n", sanitize_text(item)));
             }
         }
         if let Some(ev) = &eval {
@@ -1123,7 +1173,7 @@ views:
         let prev = card.meta.status.as_str().to_string();
         let today = Local::now().format("%Y-%m-%d").to_string();
         let now_ts = Local::now().format("%Y-%m-%d %H:%M").to_string();
-        let new_owner = owner.trim().trim_start_matches('@').to_lowercase();
+        let new_owner = sanitize_text(owner.trim().trim_start_matches('@')).to_lowercase();
 
         match card.meta.status {
             TaskStatus::Done | TaskStatus::Archived => {
@@ -1167,7 +1217,7 @@ views:
             String::new()
         };
         card.meta.status = TaskStatus::InProgress;
-        card.meta.owner = new_owner;
+        card.meta.owner = new_owner.clone();
         // A new claim starts a new attempt: any earlier review receipt no longer applies.
         card.meta.receipt = None;
         // Pin the check on a fresh claim only. Re-claiming work already in progress or under
@@ -1182,7 +1232,7 @@ views:
         let resolved_sid = session_id
             .filter(|s| !s.trim().is_empty())
             .or_else(Self::detect_env_session_id);
-        Self::record_session_on_card(&mut card, owner, resolved_sid.as_deref());
+        Self::record_session_on_card(&mut card, &new_owner, resolved_sid.as_deref());
         card.meta.updated = today;
         let session_note = card
             .meta
@@ -1193,7 +1243,7 @@ views:
             "{}\n- `{}`: Claimed by `{}` (`in-progress`){}{}.",
             card.body.trim_end(),
             now_ts,
-            owner,
+            new_owner,
             takeover,
             session_note
         );
@@ -1207,7 +1257,7 @@ views:
             } else {
                 "claimed-forced"
             },
-            owner,
+            &new_owner,
             card.meta.session_id.as_deref(),
             Some(&prev),
             "in-progress",
@@ -1429,6 +1479,10 @@ views:
         let mut changes = Vec::new();
 
         if let Some(title) = new_title {
+            let title = sanitize_text(&title);
+            if title.is_empty() {
+                bail!("Task title cannot be empty");
+            }
             let old_title = card.meta.title.clone();
             card.meta.title = title.clone();
             let old_h1 = format!("# {}", old_title);
@@ -1451,7 +1505,7 @@ views:
         }
 
         if let Some(o) = new_owner {
-            let clean_owner = o.trim().trim_start_matches('@').to_string();
+            let clean_owner = sanitize_text(o.trim().trim_start_matches('@'));
             card.meta.owner = clean_owner.clone();
             changes.push(format!("owner -> @{}", clean_owner));
         }
@@ -1465,7 +1519,7 @@ views:
             card.meta.dod = new_dod.clone();
             let dod_lines: Vec<String> = new_dod
                 .iter()
-                .map(|item| format!("- [ ] {}", item))
+                .map(|item| format!("- [ ] {}", sanitize_text(item)))
                 .collect();
             let new_dod_block = format!("## Definition of Done (DoD)\n{}", dod_lines.join("\n"));
             if let Some(dod_idx) = card.body.find("## Definition of Done (DoD)") {
@@ -1528,7 +1582,7 @@ views:
         }
 
         if let Some(details) = new_details {
-            card.body = replace_details(&card.body, &details);
+            card.body = replace_details(&card.body, &sanitize_multiline_text(&details));
             changes.push("details replaced".to_string());
             if card.meta.status == TaskStatus::PendingClose {
                 card.meta.status = TaskStatus::InProgress;
@@ -1579,7 +1633,7 @@ views:
         note: &str,
         session_id: Option<&str>,
     ) -> Result<TaskCard> {
-        let note = note.split_whitespace().collect::<Vec<_>>().join(" ");
+        let note = sanitize_text(&note.split_whitespace().collect::<Vec<_>>().join(" "));
         if note.is_empty() {
             bail!("Note cannot be empty");
         }
@@ -1597,7 +1651,7 @@ views:
                 card.meta.status.as_str()
             );
         }
-        let actor = actor.trim().trim_start_matches('@');
+        let actor = sanitize_text(actor.trim().trim_start_matches('@'));
         let now_ts = Local::now().format("%Y-%m-%d %H:%M").to_string();
         card.body = format!(
             "{}\n- `{}`: {}`{}`: {}",
@@ -1613,7 +1667,7 @@ views:
         self.log_event(
             &card.meta.id,
             "note",
-            actor,
+            &actor,
             session_id,
             Some(&status),
             &status,
@@ -2125,6 +2179,26 @@ pub(crate) fn replace_details(body: &str, details: &str) -> String {
         out.push('\n');
     }
     out
+}
+
+/// Strip control bytes (C0, C1, and DEL) from user-supplied text before it is stored.
+/// A task's title/owner/note is plain free text that other agents or humans write over MCP
+/// or the CLI, then later render raw to a terminal (`tk ls`/`tk show`/`tk h`); without this, a
+/// raw ESC/BEL pair in that text becomes a live ANSI/OSC sequence (window-title rewrite,
+/// clipboard write, ...) in whoever runs those commands next. `char::is_control()` covers every
+/// byte this needs to remove and keeps every printable character, including non-ASCII, intact.
+pub fn sanitize_text(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// Like [`sanitize_text`], but keeps `\n`/`\r`/`\t`: for text that is legitimately multi-line
+/// (a whole card body) where only the dangerous bytes — ESC, BEL, other C0/C1 controls — need
+/// to go, not the line structure itself. Stripping `\n` here would collapse a card's details,
+/// DoD list, and log lines into one unreadable line.
+pub fn sanitize_multiline_text(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+        .collect()
 }
 
 pub fn slugify(title: &str) -> String {
