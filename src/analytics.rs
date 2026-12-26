@@ -143,20 +143,80 @@ pub fn format_duration_concise(secs: u64) -> String {
 
 /// Same render-time backstop as `lib.rs`'s `truncate_str` (issue #20 / sourcery-finding-11):
 /// every title/actor this module prints (history, Gantt, AON, DSM) passes through here.
-fn truncate_vis(s: &str, max_chars: usize) -> String {
-    let s = &crate::store::sanitize_text(s);
-    if max_chars == 0 {
+fn char_display_width(c: char) -> usize {
+    let cp = c as u32;
+    if matches!(
+        cp,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200F
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+    ) {
+        return 0;
+    }
+    if matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2329..=0x232A
+            | 0x2E80..=0x303E
+            | 0x3040..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0xA4CF
+            | 0xA960..=0xA97F
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    ) {
+        return 2;
+    }
+    1
+}
+
+fn display_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
+
+fn truncate_vis(s: &str, max_cols: usize) -> String {
+    let s = crate::store::sanitize_text(s);
+    if max_cols == 0 {
         return String::new();
     }
-    let count = s.chars().count();
-    if count <= max_chars {
-        s.to_string()
-    } else if max_chars == 1 {
-        "…".to_string()
+    if display_width(&s) <= max_cols {
+        return s;
+    }
+    if max_cols == 1 {
+        return "…".to_string();
+    }
+    let mut out = String::new();
+    let mut width = 0usize;
+    let limit = max_cols - 1;
+    for c in s.chars() {
+        let w = char_display_width(c);
+        if width + w > limit {
+            break;
+        }
+        out.push(c);
+        width += w;
+    }
+    out.push('…');
+    out
+}
+
+fn pad_vis(s: &str, cols: usize) -> String {
+    let t = truncate_vis(s, cols);
+    let w = display_width(&t);
+    if w >= cols {
+        t
     } else {
-        let mut out: String = s.chars().take(max_chars - 1).collect();
-        out.push('…');
-        out
+        format!("{}{}", t, " ".repeat(cols - w))
     }
 }
 
@@ -553,7 +613,9 @@ pub fn print_stats(store: &TaskStore, term_w: usize) -> Result<()> {
         };
         println!(
             "   {color}@{:<10}{RESET} {:>2} ({:>3.0}%)  {color}{bar}{RESET}",
-            owner, cnt, pct
+            crate::store::sanitize_text(owner),
+            cnt,
+            pct
         );
     }
 
@@ -563,7 +625,12 @@ pub fn print_stats(store: &TaskStore, term_w: usize) -> Result<()> {
     cats_vec.sort_by_key(|a| std::cmp::Reverse(a.1));
     for (cat, cnt) in &cats_vec {
         let pct = (*cnt as f64 / total as f64) * 100.0;
-        println!("   {AQUA}{:<20}{RESET} {:>2} ({:>3.0}%)", cat, cnt, pct);
+        println!(
+            "   {AQUA}{:<20}{RESET} {:>2} ({:>3.0}%)",
+            crate::store::sanitize_text(cat),
+            cnt,
+            pct
+        );
     }
 
     // Section 5: Verification & Eval Yield
@@ -645,14 +712,14 @@ pub fn run_fuzzy_finder(
 
     let mut fzf_input = String::new();
     for c in &cards {
-        let proj = c.meta.project.as_deref().unwrap_or("");
+        let proj = crate::store::sanitize_text(c.meta.project.as_deref().unwrap_or(""));
         fzf_input.push_str(&format!(
             "{:<6} │ {:<2} │ {:<13} │ @{:<8} │ {} {} \t{}\n",
             c.meta.id,
             c.meta.priority,
             c.meta.status.as_str(),
-            c.meta.owner,
-            c.meta.title,
+            crate::store::sanitize_text(&c.meta.owner),
+            crate::store::sanitize_text(&c.meta.title),
             proj,
             c.path
         ));
@@ -1030,11 +1097,11 @@ pub fn generate_cpm_summary_long(
                 "- {BOLD}{AQUA}{}{RESET} [{}] \"{}\"\n  Dur: {} | ES: {} · EF: {} | Owner: @{}\n",
                 t.id,
                 t.status,
-                t.title,
+                crate::store::sanitize_text(&t.title),
                 t.duration_display,
                 format_duration_concise(t.early_start),
                 format_duration_concise(t.early_finish),
-                t.owner
+                crate::store::sanitize_text(&t.owner)
             ));
         }
         s.push_str(&format!(
@@ -1069,7 +1136,7 @@ pub fn generate_cpm_summary_long(
             s.push_str(&format!(
                 "- {BOLD}{AQUA}{}{RESET}: \"{}\"\n  Buffer: {GREEN}{}{RESET} | ES: {} · LS: {}\n",
                 t.id,
-                t.title,
+                crate::store::sanitize_text(&t.title),
                 t.buffer_display,
                 format_duration_concise(t.early_start),
                 format_duration_concise(t.late_start)
@@ -1089,7 +1156,13 @@ pub fn generate_cpm_summary_long(
     if !pending_close_tasks.is_empty() {
         let p_ids: Vec<_> = pending_close_tasks
             .iter()
-            .map(|t| format!("{BOLD}{AQUA}{}{RESET} (@{})", t.id, t.owner))
+            .map(|t| {
+                format!(
+                    "{BOLD}{AQUA}{}{RESET} (@{})",
+                    t.id,
+                    crate::store::sanitize_text(&t.owner)
+                )
+            })
             .collect();
         s.push_str(&format!(
             "{}. Human sign-off: review and close tasks in pending-close: {}.\n",
@@ -1117,7 +1190,13 @@ pub fn generate_cpm_summary_long(
     if !in_progress_tasks.is_empty() {
         let ip_ids: Vec<_> = in_progress_tasks
             .iter()
-            .map(|t| format!("{BOLD}{AQUA}{}{RESET} (@{})", t.id, t.owner))
+            .map(|t| {
+                format!(
+                    "{BOLD}{AQUA}{}{RESET} (@{})",
+                    t.id,
+                    crate::store::sanitize_text(&t.owner)
+                )
+            })
             .collect();
         s.push_str(&format!(
             "{}. Active Work: Focus execution on in-progress tasks: {}.\n",
@@ -1359,10 +1438,10 @@ pub fn render_terminal_gantt(analysis: &CpmAnalysis, term_w: usize) {
         };
 
         let row_label = if label_w >= 22 {
-            let owner_trunc = truncate_vis(&t.owner, 6);
+            let owner_cell = pad_vis(&t.owner, 6);
             format!(
-                "{BOLD}{:<7}{RESET} {DIM}@{:<6}{RESET} {:<6}",
-                t.id, owner_trunc, status_short
+                "{BOLD}{:<7}{RESET} {DIM}@{}{RESET} {:<6}",
+                t.id, owner_cell, status_short
             )
         } else if label_w >= 18 {
             format!("{BOLD}{:<7}{RESET} {:<10}", t.id, status_short)
@@ -1534,44 +1613,22 @@ pub fn render_terminal_aon(analysis: &CpmAnalysis, term_w: usize, project_filter
             );
 
             // Line 2: Title
-            let mut title_sub = t.title.clone();
-            if title_sub.chars().count() > inner_w {
-                title_sub = title_sub
-                    .chars()
-                    .take(inner_w.saturating_sub(1))
-                    .collect::<String>()
-                    + "…";
-            }
-            let pad_title = inner_w.saturating_sub(title_sub.chars().count());
-            println!(
-                "  {DIM}│{RESET} {}{}{} {DIM}│{RESET}",
-                title_sub,
-                " ".repeat(pad_title),
-                RESET
-            );
+            let title_cell = pad_vis(&t.title, inner_w);
+            println!("  {DIM}│{RESET} {}{} {DIM}│{RESET}", title_cell, RESET);
 
             // Line 3: Metrics (Dur, ES, EF, Buffer, Owner)
             let es_str = format_duration_concise(t.early_start);
             let ef_str = format_duration_concise(t.early_finish);
             let metrics_str = format!(
                 "d: {} │ ES: {} · EF: {} │ Buf: {} │ @{}",
-                t.duration_display, es_str, ef_str, t.buffer_display, t.owner
+                t.duration_display,
+                es_str,
+                ef_str,
+                t.buffer_display,
+                crate::store::sanitize_text(&t.owner)
             );
-            let mut metrics_sub = metrics_str.clone();
-            if metrics_sub.chars().count() > inner_w {
-                metrics_sub = metrics_sub
-                    .chars()
-                    .take(inner_w.saturating_sub(1))
-                    .collect::<String>()
-                    + "…";
-            }
-            let pad_metrics = inner_w.saturating_sub(metrics_sub.chars().count());
-            println!(
-                "  {DIM}│{RESET} {}{}{} {DIM}│{RESET}",
-                metrics_sub,
-                " ".repeat(pad_metrics),
-                RESET
-            );
+            let metrics_cell = pad_vis(&metrics_str, inner_w);
+            println!("  {DIM}│{RESET} {}{} {DIM}│{RESET}", metrics_cell, RESET);
 
             // Line 4: Prerequisites if any
             if !t.blocked_by.is_empty() {
@@ -2006,5 +2063,20 @@ mod tests {
         assert!(colored.contains("\x1b[38;2;209;154;102m2\x1b[0m"));
         assert!(colored.contains("\x1b[38;2;198;120;221mtrue\x1b[0m"));
         assert!(colored.contains("\x1b[38;2;152;195;121m\"ken\"\x1b[0m"));
+    }
+
+    #[test]
+    fn test_pad_vis_handles_wide_cjk_owners_and_control_bytes() {
+        let wide = pad_vis("日本語テスト", 6);
+        assert_eq!(display_width(&wide), 6, "got: {wide:?}");
+        assert_eq!(wide, "日本… ");
+
+        let ascii = pad_vis("ken", 6);
+        assert_eq!(display_width(&ascii), 6);
+        assert_eq!(ascii, "ken   ");
+
+        let dirty = pad_vis("bob\x1b[31m", 6);
+        assert!(!dirty.contains('\x1b'));
+        assert_eq!(display_width(&dirty), 6);
     }
 }
