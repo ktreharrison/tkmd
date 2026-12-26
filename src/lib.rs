@@ -118,12 +118,18 @@ enum Commands {
         /// Output as JSON (for jq / duckdb)
         #[arg(long)]
         json: bool,
+        /// Emit compact summary objects when used with `--json` (matches MCP `task_list`)
+        #[arg(long)]
+        compact: bool,
     },
     /// Show full details, DoD checklist, session resume command, and execution log (alias: `s`)
     #[command(visible_alias = "s")]
     Show {
         /// Task ID (e.g. 1 or tk-001)
         id: String,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Claim / start task(s) -> in-progress (alias: `c`)
     #[command(visible_alias = "c")]
@@ -187,6 +193,9 @@ enum Commands {
         /// Agent session ID or resume command (e.g. 8y9380573586 or "claude -r 8y9380573586")
         #[arg(short, long)]
         session: Option<String>,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Complete a task -> done (+ Daily Note entry in Obsidian mode, + `[hooks].on_done`) (alias: `d`)
     #[command(visible_alias = "d")]
@@ -226,6 +235,20 @@ enum Commands {
         /// Agent session ID or resume command, recorded on the note event
         #[arg(short, long)]
         session: Option<String>,
+    },
+    /// Check or uncheck an individual Definition of Done (DoD) item by 1-based index
+    #[command(visible_alias = "check")]
+    Dod {
+        /// Task ID (e.g. 1 or tk-001)
+        id: String,
+        /// 1-based DoD item number (e.g. 1, 2, 3)
+        index: usize,
+        /// Uncheck the item instead of checking it off
+        #[arg(long)]
+        uncheck: bool,
+        /// Who is updating the DoD item (default: you at a terminal, `agent` otherwise)
+        #[arg(short, long)]
+        actor: Option<String>,
     },
     /// Edit a task card directly in Helix (`hx`) or $EDITOR (alias: `e`)
     #[command(visible_alias = "e")]
@@ -307,10 +330,17 @@ enum Commands {
         /// Maximum number of recent events to display
         #[arg(short, long, default_value_t = 30)]
         limit: usize,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Flow telemetry: duration, wait time, category/agent split, eval yield, insights & opportunities (alias: `st`)
     #[command(visible_alias = "st")]
-    Stats,
+    Stats {
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Fuzzy search tasks (interactive `fzf` + `bat` preview when no query or `-i` passed) (alias: `f`, `search`)
     #[command(visible_alias = "f", alias = "search")]
     Find {
@@ -454,6 +484,7 @@ struct WinSize {
 }
 
 #[cfg(not(target_os = "windows"))]
+// SAFETY: Matches the variadic libc `ioctl(int fd, unsigned long request, ...)` signature for `TIOCGWINSZ` on Linux/macOS.
 unsafe extern "C" {
     fn ioctl(fd: i32, request: u64, ...) -> i32;
 }
@@ -484,6 +515,8 @@ fn terminal_width() -> usize {
                 ws_xpixel: 0,
                 ws_ypixel: 0,
             };
+            // SAFETY: `ws` is a valid stack-allocated `#[repr(C)] WinSize` matching POSIX `struct winsize`
+            // (four `u16` fields = 8 bytes), and `TIOCGWINSZ` writes exactly `struct winsize`.
             let rc = unsafe { ioctl(fd, TIOCGWINSZ, &mut ws) };
             if rc == 0 && ws.ws_col >= 30 {
                 return ws.ws_col as usize;
@@ -1271,6 +1304,7 @@ pub fn run() -> Result<()> {
         status: None,
         all: false,
         json: false,
+        compact: false,
     }) {
         Commands::Add {
             shorthand,
@@ -1303,6 +1337,7 @@ pub fn run() -> Result<()> {
             status,
             all,
             json,
+            compact,
         } => {
             let cards = store.list_all()?;
             let filtered: Vec<_> = cards
@@ -1338,15 +1373,24 @@ pub fn run() -> Result<()> {
                 .collect();
 
             if json {
-                crate::analytics::print_json_value(&filtered, false)?;
+                if compact {
+                    let summaries: Vec<_> = filtered.iter().map(crate::mcp::card_summary).collect();
+                    crate::analytics::print_json_value(&summaries, false)?;
+                } else {
+                    crate::analytics::print_json_value(&filtered, false)?;
+                }
                 return Ok(());
             }
 
             print_dashboard_table(&store, &filtered);
         }
-        Commands::Show { id } => {
+        Commands::Show { id, json } => {
             let mut card = store.find_task(&id)?;
             TaskStore::sync_card_sessions(&mut card);
+            if json {
+                crate::analytics::print_json_value(&card, false)?;
+                return Ok(());
+            }
             let scope_badge = match card.scope {
                 CardScope::Local => format!("{AQUA}[local]{RESET}"),
                 CardScope::Global => format!("{PURPLE}[global]{RESET}"),
@@ -1561,6 +1605,7 @@ pub fn run() -> Result<()> {
             actor,
             note,
             session,
+            json,
         } => {
             if !ids.is_empty() {
                 let actor = actor.unwrap_or_else(|| {
@@ -1570,13 +1615,31 @@ pub fn run() -> Result<()> {
                         "agent".to_string()
                     }
                 });
+                if json {
+                    for task_id in &ids {
+                        store.find_task(task_id)?;
+                    }
+                }
+                let mut submitted = Vec::new();
                 for task_id in &ids {
-                    let card = store.submit_for_review(
+                    let card = match store.submit_for_review(
                         task_id,
                         &actor,
                         note.as_deref(),
                         session.clone(),
-                    )?;
+                    ) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            if json && !submitted.is_empty() {
+                                let _ = crate::analytics::print_json_value(&submitted, false);
+                            }
+                            return Err(e);
+                        }
+                    };
+                    if json {
+                        submitted.push(card);
+                        continue;
+                    }
                     let sess_info = card
                         .meta
                         .resume_command()
@@ -1599,6 +1662,16 @@ pub fn run() -> Result<()> {
                         );
                     }
                 }
+                if json {
+                    crate::analytics::print_json_value(&submitted, false)?;
+                }
+            } else if json {
+                let cards = store.list_all()?;
+                let pending: Vec<_> = cards
+                    .into_iter()
+                    .filter(|c| c.meta.status == TaskStatus::PendingClose)
+                    .collect();
+                crate::analytics::print_json_value(&pending, false)?;
             } else {
                 print_review_dashboard(&store)?;
             }
@@ -1664,6 +1737,28 @@ pub fn run() -> Result<()> {
             println!(
                 "{GREEN}📝 Noted{RESET} on {BOLD}{}{RESET} by `{}`: {}",
                 card.meta.id, actor, card.meta.title
+            );
+        }
+        Commands::Dod {
+            id,
+            index,
+            uncheck,
+            actor,
+        } => {
+            let actor = actor.unwrap_or_else(|| {
+                if is_interactive() {
+                    store.config.default_owner.clone()
+                } else {
+                    "agent".to_string()
+                }
+            });
+            let checked = !uncheck;
+            let card = store.set_dod_item_checked(&id, index, checked, &actor)?;
+            let mark = if checked { "[x]" } else { "[ ]" };
+            let verb = if checked { "Checked" } else { "Unchecked" };
+            println!(
+                "{GREEN}✓ {verb}{RESET} {BOLD}{}{RESET} DoD #{index} {mark}",
+                card.meta.id
             );
         }
         Commands::Edit { id } => {
@@ -1996,11 +2091,19 @@ pub fn run() -> Result<()> {
                 std::thread::sleep(Duration::from_millis(200));
             }
         }
-        Commands::History { id, limit } => {
-            analytics::print_history(&store, id.as_deref(), limit, terminal_width())?;
+        Commands::History { id, limit, json } => {
+            if json {
+                analytics::print_history_json(&store, id.as_deref(), limit)?;
+            } else {
+                analytics::print_history(&store, id.as_deref(), limit, terminal_width())?;
+            }
         }
-        Commands::Stats => {
-            analytics::print_stats(&store, terminal_width())?;
+        Commands::Stats { json } => {
+            if json {
+                analytics::print_stats_json(&store)?;
+            } else {
+                analytics::print_stats(&store, terminal_width())?;
+            }
         }
         Commands::Find {
             query,
@@ -2161,7 +2264,10 @@ pub fn run() -> Result<()> {
                         if !analysis.critical_path.is_empty() {
                             println!(
                                 "  {BOLD}Critical Path:{RESET}    {BOLD}{RED}{}{RESET}",
-                                analysis.critical_path.join(" ➔ ")
+                                crate::analytics::format_critical_path(
+                                    &analysis.critical_path,
+                                    &analysis.schedule
+                                )
                             );
                         }
                         let crit_count = analysis.schedule.iter().filter(|t| t.is_critical).count();
@@ -2220,7 +2326,10 @@ pub fn run() -> Result<()> {
                         if !analysis.critical_path.is_empty() {
                             println!(
                                 "  {BOLD}Critical Path:{RESET}    {BOLD}{RED}{}{RESET}",
-                                analysis.critical_path.join(" ➔ ")
+                                crate::analytics::format_critical_path(
+                                    &analysis.critical_path,
+                                    &analysis.schedule
+                                )
                             );
                         }
                         let crit_count = analysis.schedule.iter().filter(|t| t.is_critical).count();
@@ -2264,7 +2373,10 @@ pub fn run() -> Result<()> {
                         if !analysis.critical_path.is_empty() {
                             println!(
                                 "  {BOLD}Path:{RESET}     {BOLD}{RED}{}{RESET}",
-                                analysis.critical_path.join(" ➔ ")
+                                crate::analytics::format_critical_path(
+                                    &analysis.critical_path,
+                                    &analysis.schedule
+                                )
                             );
                         }
                         let crit_count = analysis.schedule.iter().filter(|t| t.is_critical).count();
@@ -2556,7 +2668,10 @@ pub fn run() -> Result<()> {
                     );
                     println!(
                         "  {BOLD}{RED}{}{RESET}\n",
-                        analysis.critical_path.join(" ➔ ")
+                        crate::analytics::format_critical_path(
+                            &analysis.critical_path,
+                            &analysis.schedule
+                        )
                     );
                 }
             } else if is_mermaid {
@@ -3445,6 +3560,96 @@ mod tests {
                 assert_eq!(bin, "tkmd");
             }
             other => panic!("Expected Completions, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_cli_parse_json_and_compact_flags() {
+        match Cli::try_parse_from(["tk", "ls", "--json", "--compact"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Ls { json, compact, .. }) => {
+                assert!(json);
+                assert!(compact);
+            }
+            other => panic!("Expected Ls, got {:?}", other),
+        }
+        match Cli::try_parse_from(["tk", "show", "1", "--json"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Show { id, json }) => {
+                assert_eq!(id, "1");
+                assert!(json);
+            }
+            other => panic!("Expected Show, got {:?}", other),
+        }
+        match Cli::try_parse_from(["tk", "review", "--json"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Review { ids, json, .. }) => {
+                assert!(ids.is_empty());
+                assert!(json);
+            }
+            other => panic!("Expected Review, got {:?}", other),
+        }
+        match Cli::try_parse_from(["tk", "stats", "--json"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Stats { json }) => assert!(json),
+            other => panic!("Expected Stats, got {:?}", other),
+        }
+        match Cli::try_parse_from(["tk", "history", "1", "--json", "--limit", "5"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::History { id, limit, json }) => {
+                assert_eq!(id.as_deref(), Some("1"));
+                assert_eq!(limit, 5);
+                assert!(json);
+            }
+            other => panic!("Expected History, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_cli_parse_dod_command() {
+        match Cli::try_parse_from(["tk", "dod", "1", "2"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Dod {
+                id,
+                index,
+                uncheck,
+                actor,
+            }) => {
+                assert_eq!(id, "1");
+                assert_eq!(index, 2);
+                assert!(!uncheck);
+                assert!(actor.is_none());
+            }
+            other => panic!("Expected Dod, got {:?}", other),
+        }
+        match Cli::try_parse_from(["tk", "check", "tk-001", "1", "--uncheck", "-a", "claude"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Dod {
+                id,
+                index,
+                uncheck,
+                actor,
+            }) => {
+                assert_eq!(id, "tk-001");
+                assert_eq!(index, 1);
+                assert!(uncheck);
+                assert_eq!(actor.as_deref(), Some("claude"));
+            }
+            other => panic!("Expected Dod, got {:?}", other),
         }
     }
 }
