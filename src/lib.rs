@@ -454,6 +454,7 @@ struct WinSize {
 }
 
 #[cfg(not(target_os = "windows"))]
+// SAFETY: Matches the variadic libc `ioctl(int fd, unsigned long request, ...)` signature for `TIOCGWINSZ` on Linux/macOS.
 unsafe extern "C" {
     fn ioctl(fd: i32, request: u64, ...) -> i32;
 }
@@ -484,6 +485,8 @@ fn terminal_width() -> usize {
                 ws_xpixel: 0,
                 ws_ypixel: 0,
             };
+            // SAFETY: `ws` is a valid stack-allocated `#[repr(C)] WinSize` matching POSIX `struct winsize`
+            // (four `u16` fields = 8 bytes), and `TIOCGWINSZ` writes exactly `struct winsize`.
             let rc = unsafe { ioctl(fd, TIOCGWINSZ, &mut ws) };
             if rc == 0 && ws.ws_col >= 30 {
                 return ws.ws_col as usize;

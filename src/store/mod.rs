@@ -503,8 +503,30 @@ views:
             if obs_dir.exists() {
                 let types_path = obs_dir.join("types.json");
                 let mut root_json: serde_json::Value = if types_path.exists() {
-                    let raw = fs::read_to_string(&types_path).unwrap_or_else(|_| "{}".to_string());
-                    serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({"types": {}}))
+                    let raw = fs::read_to_string(&types_path)
+                        .with_context(|| format!("Failed to read existing {:?}", types_path))?;
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(&raw).with_context(|| {
+                            format!(
+                                "Existing {:?} contains invalid JSON; refusing to overwrite it",
+                                types_path
+                            )
+                        })?;
+                    if !parsed.is_object() {
+                        bail!(
+                            "Existing {:?} is not a JSON object; refusing to overwrite it",
+                            types_path
+                        );
+                    }
+                    if let Some(types_val) = parsed.get("types")
+                        && !types_val.is_object()
+                    {
+                        bail!(
+                            "Existing {:?} has a non-object `types` field; refusing to overwrite it",
+                            types_path
+                        );
+                    }
+                    parsed
                 } else {
                     serde_json::json!({"types": {}})
                 };
@@ -530,7 +552,8 @@ views:
                             .or_insert_with(|| serde_json::Value::String(v.to_string()));
                     }
                 }
-                let _ = fs::write(&types_path, serde_json::to_string_pretty(&root_json)?);
+                fs::write(&types_path, serde_json::to_string_pretty(&root_json)?)
+                    .with_context(|| format!("Failed to write {:?}", types_path))?;
             }
         }
 
