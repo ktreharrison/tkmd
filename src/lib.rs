@@ -1612,14 +1612,27 @@ pub fn run() -> Result<()> {
                         "agent".to_string()
                     }
                 });
+                if json {
+                    for task_id in &ids {
+                        store.find_task(task_id)?;
+                    }
+                }
                 let mut submitted = Vec::new();
                 for task_id in &ids {
-                    let card = store.submit_for_review(
+                    let card = match store.submit_for_review(
                         task_id,
                         &actor,
                         note.as_deref(),
                         session.clone(),
-                    )?;
+                    ) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            if json && !submitted.is_empty() {
+                                let _ = crate::analytics::print_json_value(&submitted, false);
+                            }
+                            return Err(e);
+                        }
+                    };
                     if json {
                         submitted.push(card);
                         continue;

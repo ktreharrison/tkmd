@@ -665,12 +665,14 @@ fn read_commands_emit_valid_json_and_compact_ls() {
     ]);
     sb.ok(&["claim", "1", "-o", "claude", "-s", "sess-1"]);
     sb.ok(&["review", "1", "-a", "claude", "-n", "ready"]);
+    // Add a second task in `ready` status so `review --json` proves it filters to `pending-close`.
+    sb.ok(&["add", "p2", "ready task not in review"]);
 
     // ls --json --compact omits body and returns compact summary fields
     let ls_out = sb.ok(&["ls", "--json", "--compact"]);
     let ls_json: serde_json::Value = serde_json::from_str(&ls_out).expect("valid ls compact json");
     let arr = ls_json.as_array().expect("ls json is array");
-    assert_eq!(arr.len(), 1);
+    assert_eq!(arr.len(), 2);
     assert_eq!(arr[0]["id"], "tk-001");
     assert_eq!(arr[0]["status"], "pending-close");
     assert!(
@@ -689,7 +691,7 @@ fn read_commands_emit_valid_json_and_compact_ls() {
             .contains("Long body details")
     );
 
-    // review --json lists pending-close cards
+    // review --json lists only pending-close cards (excludes ready tk-002)
     let rev_out = sb.ok(&["review", "--json"]);
     let rev_json: serde_json::Value = serde_json::from_str(&rev_out).expect("valid review json");
     let rev_arr = rev_json.as_array().expect("review json is array");
@@ -699,7 +701,7 @@ fn read_commands_emit_valid_json_and_compact_ls() {
     // stats --json returns structured telemetry
     let stats_out = sb.ok(&["stats", "--json"]);
     let stats_json: serde_json::Value = serde_json::from_str(&stats_out).expect("valid stats json");
-    assert_eq!(stats_json["total"], 1);
+    assert_eq!(stats_json["total"], 2);
     assert_eq!(stats_json["active_review_wait_count"], 1);
     assert_eq!(stats_json["completed_review_wait_count"], 0);
 
