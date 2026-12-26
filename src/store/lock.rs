@@ -108,13 +108,11 @@ impl CardLock {
     }
 
     pub fn acquire_exclusive(path: &Path) -> Result<Self> {
-        use std::io::{Seek, SeekFrom, Write};
-
         // Hidden sibling (`.tk-001-x.lock`) so lock files stay out of Obsidian and `ls`.
         let lock_path = Self::lock_path_for(path);
 
         for _ in 0..64 {
-            let mut file = std::fs::OpenOptions::new()
+            let file = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create(true)
@@ -127,22 +125,26 @@ impl CardLock {
 
             // Verify the locked handle still matches the path on disk (a prior holder
             // deletes `lock_path` while still holding the lock, right before unlocking --
-            // see Drop below). The Unix lock checks this with a `dev`/`ino` comparison;
-            // its Windows analogue (`file_index`/`volume_serial_number`) is nightly-only
-            // (`windows_by_handle`, rust-lang/rust#63010), so stamp our own PID into the
-            // file now that we hold the lock (no two concurrently running processes share
-            // one), then check a completely fresh, independent lookup of the path still
-            // reads it back: that only holds if the path still names the exact file object
-            // we just locked.
-            let token = std::process::id().to_string();
-            let stamped = file
-                .set_len(0)
-                .and_then(|_| file.seek(SeekFrom::Start(0)))
-                .and_then(|_| file.write_all(token.as_bytes()))
-                .and_then(|_| file.flush());
-
-            if stamped.is_ok()
-                && std::fs::read(&lock_path).ok().as_deref() == Some(token.as_bytes())
+            // see Drop below). The Unix lock checks this with a `dev`/`ino` comparison.
+            //
+            // Two things ruled out first: `file_index`/`volume_serial_number`, the direct
+            // Windows analogue of `dev`/`ino`, are nightly-only
+            // (`windows_by_handle`, rust-lang/rust#63010). And comparing *content* (stamping
+            // a token, then reading it back via a second, independent handle) doesn't work
+            // either: an exclusive `LockFileEx` on Windows denies *other handles* both read
+            // and write access to the locked byte range (confirmed against
+            // learn.microsoft.com/windows/win32/fileio/locking-and-unlocking-byte-ranges-in-files,
+            // and against this exact failure on windows-latest CI), so a second handle's read
+            // of the path fails outright while we hold the lock through the first handle --
+            // unlike Unix's `flock`, which is purely advisory and never blocks a `stat`/`read`
+            // from an uninvolved fd.
+            //
+            // `creation_time()` (stable since Rust 1.1.0) is metadata, not a byte-range read,
+            // so it isn't subject to that same block: a file's creation time doesn't change
+            // for its lifetime, and a delete-then-recreate always produces a different one.
+            use std::os::windows::fs::MetadataExt;
+            if let (Ok(held), Ok(fresh)) = (file.metadata(), std::fs::metadata(&lock_path))
+                && held.creation_time() == fresh.creation_time()
             {
                 return Ok(Self { file, lock_path });
             }
@@ -158,12 +160,12 @@ impl CardLock {
 impl Drop for CardLock {
     fn drop(&mut self) {
         // Unlink while still holding the lock so 0-byte `.lock` files never accumulate in
-        // `tasks/`, matching the Unix lock's behaviour. Re-run the same fresh-lookup check
-        // `acquire_exclusive` uses before unlinking: our own content token is still what we
-        // stamped (nothing else can have written to a file we hold the exclusive lock on),
-        // so this only confirms the path still points at it.
-        if std::fs::read(&self.lock_path).ok().as_deref()
-            == Some(std::process::id().to_string().as_bytes())
+        // `tasks/`, matching the Unix lock's behaviour. Same check as `acquire_exclusive`:
+        // `creation_time()` is metadata, so reading it via a fresh, independent lookup of the
+        // path is not blocked by the exclusive lock we're still holding through `self.file`.
+        use std::os::windows::fs::MetadataExt;
+        if let (Ok(held), Ok(fresh)) = (self.file.metadata(), std::fs::metadata(&self.lock_path))
+            && held.creation_time() == fresh.creation_time()
         {
             let _ = std::fs::remove_file(&self.lock_path);
         }
