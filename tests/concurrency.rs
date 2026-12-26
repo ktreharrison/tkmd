@@ -696,3 +696,24 @@ fn windows_bisect_add_write() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+const TK_BISECT_PROBE: &str = env!("CARGO_BIN_EXE_tk_bisect_probe");
+
+/// `--help` also overflowed (see `windows_bisect_help_only`), which never reaches `add`'s store
+/// code -- but it still goes through `Cli::parse()`, which must build the whole derived
+/// `Cli`/`Commands` clap tree (26+ subcommands) before it can print help. This probe binary
+/// skips clap, `tkmd`'s lib crate, and this crate's other dependencies entirely: it only prints
+/// a literal and exits. If it passes on windows-latest while the other three probes fail, the
+/// overflow is specific to building/parsing the derived clap tree, not to process startup.
+#[test]
+fn windows_bisect_probe_binary_no_clap() {
+    let out = std::process::Command::new(TK_BISECT_PROBE)
+        .output()
+        .expect("failed to run tk_bisect_probe");
+    assert!(
+        out.status.success(),
+        "tk_bisect_probe failed: status={:?} stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
