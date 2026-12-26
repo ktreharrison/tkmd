@@ -236,6 +236,20 @@ enum Commands {
         #[arg(short, long)]
         session: Option<String>,
     },
+    /// Check or uncheck an individual Definition of Done (DoD) item by 1-based index
+    #[command(visible_alias = "check")]
+    Dod {
+        /// Task ID (e.g. 1 or tk-001)
+        id: String,
+        /// 1-based DoD item number (e.g. 1, 2, 3)
+        index: usize,
+        /// Uncheck the item instead of checking it off
+        #[arg(long)]
+        uncheck: bool,
+        /// Who is updating the DoD item (default: you at a terminal, `agent` otherwise)
+        #[arg(short, long)]
+        actor: Option<String>,
+    },
     /// Edit a task card directly in Helix (`hx`) or $EDITOR (alias: `e`)
     #[command(visible_alias = "e")]
     Edit {
@@ -1707,6 +1721,28 @@ pub fn run() -> Result<()> {
             println!(
                 "{GREEN}📝 Noted{RESET} on {BOLD}{}{RESET} by `{}`: {}",
                 card.meta.id, actor, card.meta.title
+            );
+        }
+        Commands::Dod {
+            id,
+            index,
+            uncheck,
+            actor,
+        } => {
+            let actor = actor.unwrap_or_else(|| {
+                if is_interactive() {
+                    store.config.default_owner.clone()
+                } else {
+                    "agent".to_string()
+                }
+            });
+            let checked = !uncheck;
+            let card = store.set_dod_item_checked(&id, index, checked, &actor)?;
+            let mark = if checked { "[x]" } else { "[ ]" };
+            let verb = if checked { "Checked" } else { "Unchecked" };
+            println!(
+                "{GREEN}✓ {verb}{RESET} {BOLD}{}{RESET} DoD #{index} {mark}",
+                card.meta.id
             );
         }
         Commands::Edit { id } => {
@@ -3560,6 +3596,44 @@ mod tests {
                 assert!(json);
             }
             other => panic!("Expected History, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_cli_parse_dod_command() {
+        match Cli::try_parse_from(["tk", "dod", "1", "2"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Dod {
+                id,
+                index,
+                uncheck,
+                actor,
+            }) => {
+                assert_eq!(id, "1");
+                assert_eq!(index, 2);
+                assert!(!uncheck);
+                assert!(actor.is_none());
+            }
+            other => panic!("Expected Dod, got {:?}", other),
+        }
+        match Cli::try_parse_from(["tk", "check", "tk-001", "1", "--uncheck", "-a", "claude"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Dod {
+                id,
+                index,
+                uncheck,
+                actor,
+            }) => {
+                assert_eq!(id, "tk-001");
+                assert_eq!(index, 1);
+                assert!(uncheck);
+                assert_eq!(actor.as_deref(), Some("claude"));
+            }
+            other => panic!("Expected Dod, got {:?}", other),
         }
     }
 }
