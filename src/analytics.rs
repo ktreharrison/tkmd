@@ -161,12 +161,24 @@ fn truncate_vis(s: &str, max_chars: usize) -> String {
 }
 
 /// Render `tk history [id]` (alias `tk h`) — chronological event timeline with step deltas.
-pub fn print_history(
-    store: &TaskStore,
-    id_filter: Option<&str>,
-    limit: usize,
-    term_w: usize,
-) -> Result<()> {
+#[derive(Debug, Clone, Serialize)]
+pub struct HistoryEntryJson {
+    pub timestamp: String,
+    pub id: String,
+    pub action: String,
+    pub actor: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub from_status: Option<String>,
+    pub to_status: String,
+    pub eval_passed: Option<bool>,
+    pub delta: String,
+    pub title: String,
+}
+
+type HistoryRow = (TaskEvent, Option<DateTime<FixedOffset>>, String);
+
+fn collect_history_rows(store: &TaskStore, id_filter: Option<&str>) -> Result<Vec<HistoryRow>> {
     let events = store.read_events()?;
     let norm_filter = id_filter.map(|q| {
         if let Ok(n) = q.parse::<u32>() {
@@ -200,6 +212,46 @@ pub fn print_history(
         }
         rows.push((ev, parsed_ts, delta_str));
     }
+
+    Ok(rows)
+}
+
+pub fn build_history_json(
+    store: &TaskStore,
+    id_filter: Option<&str>,
+    limit: usize,
+) -> Result<Vec<HistoryEntryJson>> {
+    let rows = collect_history_rows(store, id_filter)?;
+    let start = rows.len().saturating_sub(limit);
+    Ok(rows[start..]
+        .iter()
+        .map(|(ev, _, delta)| HistoryEntryJson {
+            timestamp: ev.timestamp.clone(),
+            id: ev.id.clone(),
+            action: ev.action.clone(),
+            actor: ev.actor.clone(),
+            session_id: ev.session_id.clone(),
+            from_status: ev.from_status.clone(),
+            to_status: ev.to_status.clone(),
+            eval_passed: ev.eval_passed,
+            delta: delta.clone(),
+            title: ev.title.clone(),
+        })
+        .collect())
+}
+
+pub fn print_history_json(store: &TaskStore, id_filter: Option<&str>, limit: usize) -> Result<()> {
+    let entries = build_history_json(store, id_filter, limit)?;
+    print_json_value(&entries, false)
+}
+
+pub fn print_history(
+    store: &TaskStore,
+    id_filter: Option<&str>,
+    limit: usize,
+    term_w: usize,
+) -> Result<()> {
+    let rows = collect_history_rows(store, id_filter)?;
 
     if rows.is_empty() {
         println!("{DIM}  No history events recorded yet.{RESET}");
@@ -477,6 +529,15 @@ pub fn compute_stats_from_data(
         completion_time_p90_secs: percentile(&completion_times, 90.0),
         completion_time_tpm90_secs: tpm90(&completion_times),
     }
+}
+
+/// Render `tk stats --json` as structured telemetry JSON.
+pub fn print_stats_json(store: &TaskStore) -> Result<()> {
+    let cards = store.list_all()?;
+    let events = store.read_events()?;
+    let now = Local::now().fixed_offset();
+    let report = compute_stats_from_data(&cards, &events, &store.config.default_owner, now);
+    print_json_value(&report, false)
 }
 
 /// Render `tk stats` (alias `tk st`) — Queueing metrics, durations, splits, eval yield, and insights.

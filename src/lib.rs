@@ -118,12 +118,18 @@ enum Commands {
         /// Output as JSON (for jq / duckdb)
         #[arg(long)]
         json: bool,
+        /// Emit compact summary objects when used with `--json` (matches MCP `task_list`)
+        #[arg(long)]
+        compact: bool,
     },
     /// Show full details, DoD checklist, session resume command, and execution log (alias: `s`)
     #[command(visible_alias = "s")]
     Show {
         /// Task ID (e.g. 1 or tk-001)
         id: String,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Claim / start task(s) -> in-progress (alias: `c`)
     #[command(visible_alias = "c")]
@@ -187,6 +193,9 @@ enum Commands {
         /// Agent session ID or resume command (e.g. 8y9380573586 or "claude -r 8y9380573586")
         #[arg(short, long)]
         session: Option<String>,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Complete a task -> done (+ Daily Note entry in Obsidian mode, + `[hooks].on_done`) (alias: `d`)
     #[command(visible_alias = "d")]
@@ -307,10 +316,17 @@ enum Commands {
         /// Maximum number of recent events to display
         #[arg(short, long, default_value_t = 30)]
         limit: usize,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Flow telemetry: duration, wait time, category/agent split, eval yield, insights & opportunities (alias: `st`)
     #[command(visible_alias = "st")]
-    Stats,
+    Stats {
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Fuzzy search tasks (interactive `fzf` + `bat` preview when no query or `-i` passed) (alias: `f`, `search`)
     #[command(visible_alias = "f", alias = "search")]
     Find {
@@ -1271,6 +1287,7 @@ pub fn run() -> Result<()> {
         status: None,
         all: false,
         json: false,
+        compact: false,
     }) {
         Commands::Add {
             shorthand,
@@ -1303,6 +1320,7 @@ pub fn run() -> Result<()> {
             status,
             all,
             json,
+            compact,
         } => {
             let cards = store.list_all()?;
             let filtered: Vec<_> = cards
@@ -1338,15 +1356,24 @@ pub fn run() -> Result<()> {
                 .collect();
 
             if json {
-                crate::analytics::print_json_value(&filtered, false)?;
+                if compact {
+                    let summaries: Vec<_> = filtered.iter().map(crate::mcp::card_summary).collect();
+                    crate::analytics::print_json_value(&summaries, false)?;
+                } else {
+                    crate::analytics::print_json_value(&filtered, false)?;
+                }
                 return Ok(());
             }
 
             print_dashboard_table(&store, &filtered);
         }
-        Commands::Show { id } => {
+        Commands::Show { id, json } => {
             let mut card = store.find_task(&id)?;
             TaskStore::sync_card_sessions(&mut card);
+            if json {
+                crate::analytics::print_json_value(&card, false)?;
+                return Ok(());
+            }
             let scope_badge = match card.scope {
                 CardScope::Local => format!("{AQUA}[local]{RESET}"),
                 CardScope::Global => format!("{PURPLE}[global]{RESET}"),
@@ -1561,6 +1588,7 @@ pub fn run() -> Result<()> {
             actor,
             note,
             session,
+            json,
         } => {
             if !ids.is_empty() {
                 let actor = actor.unwrap_or_else(|| {
@@ -1570,6 +1598,7 @@ pub fn run() -> Result<()> {
                         "agent".to_string()
                     }
                 });
+                let mut submitted = Vec::new();
                 for task_id in &ids {
                     let card = store.submit_for_review(
                         task_id,
@@ -1577,6 +1606,10 @@ pub fn run() -> Result<()> {
                         note.as_deref(),
                         session.clone(),
                     )?;
+                    if json {
+                        submitted.push(card);
+                        continue;
+                    }
                     let sess_info = card
                         .meta
                         .resume_command()
@@ -1599,6 +1632,16 @@ pub fn run() -> Result<()> {
                         );
                     }
                 }
+                if json {
+                    crate::analytics::print_json_value(&submitted, false)?;
+                }
+            } else if json {
+                let cards = store.list_all()?;
+                let pending: Vec<_> = cards
+                    .into_iter()
+                    .filter(|c| c.meta.status == TaskStatus::PendingClose)
+                    .collect();
+                crate::analytics::print_json_value(&pending, false)?;
             } else {
                 print_review_dashboard(&store)?;
             }
@@ -1996,11 +2039,19 @@ pub fn run() -> Result<()> {
                 std::thread::sleep(Duration::from_millis(200));
             }
         }
-        Commands::History { id, limit } => {
-            analytics::print_history(&store, id.as_deref(), limit, terminal_width())?;
+        Commands::History { id, limit, json } => {
+            if json {
+                analytics::print_history_json(&store, id.as_deref(), limit)?;
+            } else {
+                analytics::print_history(&store, id.as_deref(), limit, terminal_width())?;
+            }
         }
-        Commands::Stats => {
-            analytics::print_stats(&store, terminal_width())?;
+        Commands::Stats { json } => {
+            if json {
+                analytics::print_stats_json(&store)?;
+            } else {
+                analytics::print_stats(&store, terminal_width())?;
+            }
         }
         Commands::Find {
             query,
@@ -3457,6 +3508,58 @@ mod tests {
                 assert_eq!(bin, "tkmd");
             }
             other => panic!("Expected Completions, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_cli_parse_json_and_compact_flags() {
+        match Cli::try_parse_from(["tk", "ls", "--json", "--compact"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Ls { json, compact, .. }) => {
+                assert!(json);
+                assert!(compact);
+            }
+            other => panic!("Expected Ls, got {:?}", other),
+        }
+        match Cli::try_parse_from(["tk", "show", "1", "--json"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Show { id, json }) => {
+                assert_eq!(id, "1");
+                assert!(json);
+            }
+            other => panic!("Expected Show, got {:?}", other),
+        }
+        match Cli::try_parse_from(["tk", "review", "--json"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Review { ids, json, .. }) => {
+                assert!(ids.is_empty());
+                assert!(json);
+            }
+            other => panic!("Expected Review, got {:?}", other),
+        }
+        match Cli::try_parse_from(["tk", "stats", "--json"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Stats { json }) => assert!(json),
+            other => panic!("Expected Stats, got {:?}", other),
+        }
+        match Cli::try_parse_from(["tk", "history", "1", "--json", "--limit", "5"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::History { id, limit, json }) => {
+                assert_eq!(id.as_deref(), Some("1"));
+                assert_eq!(limit, 5);
+                assert!(json);
+            }
+            other => panic!("Expected History, got {:?}", other),
         }
     }
 }
