@@ -318,6 +318,9 @@ enum Commands {
         /// Relative path to Daily Notes folder in Obsidian mode (default: journals/daily)
         #[arg(long, default_value = "journals/daily")]
         daily: String,
+        /// Overwrite an existing local or global config instead of refusing (issue #13)
+        #[arg(short, long)]
+        force: bool,
     },
     /// Live watch dashboard — auto-reflows when you resize the terminal pane or when tasks change (alias: `w`)
     #[command(visible_alias = "w")]
@@ -1327,6 +1330,13 @@ pub fn run() -> Result<()> {
         return Ok(());
     }
 
+    // Snapshot this before `load_with_scope` below, which creates a default global config as
+    // a side effect when none exists yet. `Commands::Init`'s overwrite check needs to know
+    // whether a config genuinely pre-existed, not whether this run's own eager load just
+    // created one (Sourcery, PR #41): checking after that load would see the fresh default
+    // and refuse first-time global `tk init` unconditionally.
+    let global_cfg_existed_before_run = TaskStore::config_file_path().is_file();
+
     let scope_sel = cli.scope();
     let store = TaskStore::load_with_scope(scope_sel)?;
 
@@ -1881,6 +1891,7 @@ pub fn run() -> Result<()> {
             editor,
             base,
             daily,
+            force,
         } => {
             use std::io::{self, Write};
             let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/ken".to_string());
@@ -1999,6 +2010,9 @@ pub fn run() -> Result<()> {
             };
 
             let chosen_owner = owner.unwrap_or(default_user);
+            // Global mode's overwrite check must judge against what existed before THIS run
+            // started, not the default config the eager load above may have just created.
+            let effective_force = force || (!local && !global_cfg_existed_before_run);
             let (cfg, cfg_path) = TaskStore::init_workspace(
                 chosen_mode,
                 &chosen_path,
@@ -2007,6 +2021,7 @@ pub fn run() -> Result<()> {
                 &daily,
                 chosen_editor,
                 local,
+                effective_force,
             )?;
 
             println!(
