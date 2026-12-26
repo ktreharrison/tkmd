@@ -3093,3 +3093,77 @@ fn test_init_obsidian_refuses_invalid_types_json() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[cfg(unix)]
+#[test]
+fn test_init_obsidian_refuses_dangling_types_json_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "tkmd-test-dangling-types-json-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    let obs_dir = tmp.join(".obsidian");
+    fs::create_dir_all(&obs_dir).unwrap();
+    let outside_target = tmp.join("should-not-be-created.json");
+    let types_path = obs_dir.join("types.json");
+    symlink(&outside_target, &types_path).unwrap();
+
+    let res = TaskStore::init_workspace(
+        "obsidian",
+        tmp.to_str().unwrap(),
+        "test",
+        "bases/tasks.base",
+        "journals/daily",
+        None,
+        true,
+    );
+    assert!(
+        res.is_err(),
+        "expected error on dangling types.json symlink"
+    );
+    assert!(
+        !outside_target.exists(),
+        "dangling symlink target must not be created"
+    );
+    assert!(
+        fs::symlink_metadata(&types_path)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "dangling symlink must remain untouched"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_init_obsidian_preserves_existing_types_json_keys() {
+    let tmp =
+        std::env::temp_dir().join(format!("tkmd-test-merge-types-json-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let obs_dir = tmp.join(".obsidian");
+    fs::create_dir_all(&obs_dir).unwrap();
+    let types_path = obs_dir.join("types.json");
+    fs::write(&types_path, r#"{"types": {"custom_prop": "number"}}"#).unwrap();
+
+    TaskStore::init_workspace(
+        "obsidian",
+        tmp.to_str().unwrap(),
+        "test",
+        "bases/tasks.base",
+        "journals/daily",
+        None,
+        true,
+    )
+    .unwrap();
+
+    let merged: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&types_path).unwrap()).unwrap();
+    assert_eq!(merged["types"]["custom_prop"], "number");
+    assert_eq!(merged["types"]["status"], "text");
+    assert_eq!(merged["types"]["due"], "date");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
