@@ -107,49 +107,52 @@ impl CardLock {
         }
     }
 
+    /// Unlike the Unix lock, this needs no post-lock identity check (dev/ino there; two
+    /// stable-API attempts here -- a content token, then `creation_time()` -- each broke
+    /// against a different real Windows constraint, both found on windows-latest CI: an
+    /// exclusive `LockFileEx` denies *other handles* read access to the locked range, so a
+    /// second handle can't verify by content; and Windows file timestamps don't tick fast
+    /// enough to tell two generations created within the same instant apart, which is
+    /// exactly what high-contention `add` does to the store-level lock).
+    ///
+    /// Sidesteps identity entirely: `create_new` is atomic on every platform Rust supports
+    /// (`CREATE_NEW` on Windows) -- succeeding means no one else can hold any reference to
+    /// *this* file, so there is nothing to verify. Failing (`AlreadyExists`) means a live
+    /// generation is held by someone else; open it and `lock()` it purely to block
+    /// efficiently until it's released, then retry `create_new` from the top rather than
+    /// trusting that (now unlocked, possibly already-deleted) file -- the lock there is a
+    /// wake-up signal, never permission to proceed.
     pub fn acquire_exclusive(path: &Path) -> Result<Self> {
-        // Hidden sibling (`.tk-001-x.lock`) so lock files stay out of Obsidian and `ls`.
         let lock_path = Self::lock_path_for(path);
 
-        for _ in 0..64 {
-            let file = std::fs::OpenOptions::new()
+        for _ in 0..10_000 {
+            match std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
-                .create(true)
-                .truncate(false)
+                .create_new(true)
                 .open(&lock_path)
-                .with_context(|| format!("Failed to open lock file {:?}", lock_path))?;
-
-            file.lock()
-                .with_context(|| format!("Failed to acquire exclusive lock on {:?}", lock_path))?;
-
-            // Verify the locked handle still matches the path on disk (a prior holder
-            // deletes `lock_path` while still holding the lock, right before unlocking --
-            // see Drop below). The Unix lock checks this with a `dev`/`ino` comparison.
-            //
-            // Two things ruled out first: `file_index`/`volume_serial_number`, the direct
-            // Windows analogue of `dev`/`ino`, are nightly-only
-            // (`windows_by_handle`, rust-lang/rust#63010). And comparing *content* (stamping
-            // a token, then reading it back via a second, independent handle) doesn't work
-            // either: an exclusive `LockFileEx` on Windows denies *other handles* both read
-            // and write access to the locked byte range (confirmed against
-            // learn.microsoft.com/windows/win32/fileio/locking-and-unlocking-byte-ranges-in-files,
-            // and against this exact failure on windows-latest CI), so a second handle's read
-            // of the path fails outright while we hold the lock through the first handle --
-            // unlike Unix's `flock`, which is purely advisory and never blocks a `stat`/`read`
-            // from an uninvolved fd.
-            //
-            // `creation_time()` (stable since Rust 1.1.0) is metadata, not a byte-range read,
-            // so it isn't subject to that same block: a file's creation time doesn't change
-            // for its lifetime, and a delete-then-recreate always produces a different one.
-            use std::os::windows::fs::MetadataExt;
-            if let (Ok(held), Ok(fresh)) = (file.metadata(), std::fs::metadata(&lock_path))
-                && held.creation_time() == fresh.creation_time()
             {
-                return Ok(Self { file, lock_path });
+                Ok(file) => {
+                    file.lock().with_context(|| {
+                        format!("Failed to acquire exclusive lock on {:?}", lock_path)
+                    })?;
+                    return Ok(Self { file, lock_path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if let Ok(existing) = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&lock_path)
+                    {
+                        let _ = existing.lock();
+                        let _ = existing.unlock();
+                    }
+                }
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("Failed to open lock file {:?}", lock_path));
+                }
             }
-
-            let _ = file.unlock();
         }
 
         bail!("Failed to stabilize exclusive lock on {:?}", lock_path)
@@ -159,17 +162,11 @@ impl CardLock {
 #[cfg(not(unix))]
 impl Drop for CardLock {
     fn drop(&mut self) {
-        // Unlink while still holding the lock so 0-byte `.lock` files never accumulate in
-        // `tasks/`, matching the Unix lock's behaviour. Same check as `acquire_exclusive`:
-        // `creation_time()` is metadata, so reading it via a fresh, independent lookup of the
-        // path is not blocked by the exclusive lock we're still holding through `self.file`.
-        use std::os::windows::fs::MetadataExt;
-        if let (Ok(held), Ok(fresh)) = (self.file.metadata(), std::fs::metadata(&self.lock_path))
-            && held.creation_time() == fresh.creation_time()
-        {
-            let _ = std::fs::remove_file(&self.lock_path);
-        }
-
+        // Safe unconditionally, unlike the Unix lock's verify-then-delete: `self.file` came
+        // from `create_new` succeeding, so nothing else can hold a reference to this exact
+        // generation (see `acquire_exclusive`). Delete while still holding the lock so
+        // 0-byte `.lock` files never accumulate in `tasks/`.
+        let _ = std::fs::remove_file(&self.lock_path);
         let _ = self.file.unlock();
     }
 }
