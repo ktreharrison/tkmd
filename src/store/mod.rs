@@ -502,14 +502,56 @@ views:
             let obs_dir = root.join(".obsidian");
             if obs_dir.exists() {
                 let types_path = obs_dir.join("types.json");
-                let mut root_json: serde_json::Value = if types_path.exists() {
-                    let raw = fs::read_to_string(&types_path).unwrap_or_else(|_| "{}".to_string());
-                    serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({"types": {}}))
-                } else {
-                    serde_json::json!({"types": {}})
+                let _types_lock = Self::lock_card(&types_path)?;
+                let mut existed = false;
+                let mut root_json: serde_json::Value = match fs::symlink_metadata(&types_path) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() && fs::metadata(&types_path).is_err() {
+                            bail!(
+                                "Existing {:?} is a dangling symlink; refusing to overwrite it",
+                                types_path
+                            );
+                        }
+                        existed = true;
+                        let raw = fs::read_to_string(&types_path)
+                            .with_context(|| format!("Failed to read existing {:?}", types_path))?;
+                        let parsed: serde_json::Value =
+                            serde_json::from_str(&raw).with_context(|| {
+                                format!(
+                                    "Existing {:?} contains invalid JSON; refusing to overwrite it",
+                                    types_path
+                                )
+                            })?;
+                        if !parsed.is_object() {
+                            bail!(
+                                "Existing {:?} is not a JSON object; refusing to overwrite it",
+                                types_path
+                            );
+                        }
+                        if let Some(types_val) = parsed.get("types")
+                            && !types_val.is_object()
+                        {
+                            bail!(
+                                "Existing {:?} has a non-object `types` field; refusing to overwrite it",
+                                types_path
+                            );
+                        }
+                        parsed
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        serde_json::json!({"types": {}})
+                    }
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!("Failed to inspect existing {:?}", types_path)
+                        });
+                    }
                 };
+
+                let mut changed = !existed;
                 if root_json.get("types").is_none() {
                     root_json["types"] = serde_json::json!({});
+                    changed = true;
                 }
                 if let Some(types_obj) = root_json["types"].as_object_mut() {
                     let defaults = [
@@ -525,12 +567,18 @@ views:
                         ("eval_status", "text"),
                     ];
                     for (k, v) in defaults {
-                        types_obj
-                            .entry(k.to_string())
-                            .or_insert_with(|| serde_json::Value::String(v.to_string()));
+                        if !types_obj.contains_key(k) {
+                            types_obj
+                                .insert(k.to_string(), serde_json::Value::String(v.to_string()));
+                            changed = true;
+                        }
                     }
                 }
-                let _ = fs::write(&types_path, serde_json::to_string_pretty(&root_json)?);
+                if changed {
+                    let serialized = serde_json::to_string_pretty(&root_json)?;
+                    rewrite_file_atomically(&types_path, &serialized)
+                        .with_context(|| format!("Failed to write {:?}", types_path))?;
+                }
             }
         }
 
