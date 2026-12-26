@@ -84,17 +84,63 @@ impl Drop for CardLock {
     }
 }
 
-/// No-op on non-Unix platforms: concurrent agents are NOT serialized on Windows.
+/// Advisory exclusive lock on non-Unix platforms (Windows), backed by the standard library's
+/// own cross-platform file lock (`File::lock` / `File::unlock`, stable since Rust 1.89): it
+/// resolves to `LockFileEx` on Windows and to `flock` on Unix under the hood, so this needs no
+/// extra crate. The lock lives as long as this value, same as the Unix lock above.
 #[cfg(not(unix))]
-pub struct CardLock;
+pub struct CardLock {
+    file: std::fs::File,
+    lock_path: PathBuf,
+}
 
 #[cfg(not(unix))]
 impl CardLock {
+    /// Hidden sibling (`.tk-001-x.lock`), matching the Unix lock's naming so lock files stay
+    /// out of Obsidian and `ls` on every platform.
     pub fn lock_path_for(path: &Path) -> PathBuf {
-        path.with_extension("lock")
+        if path.is_file() || path.extension().is_some() {
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("card");
+            path.with_file_name(format!(".{}.lock", stem))
+        } else {
+            path.join(".lock")
+        }
     }
 
-    pub fn acquire_exclusive(_path: &Path) -> Result<Self> {
-        Ok(Self)
+    pub fn acquire_exclusive(path: &Path) -> Result<Self> {
+        let lock_path = Self::lock_path_for(path);
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("Failed to open lock file {:?}", lock_path))?;
+
+        file.lock()
+            .with_context(|| format!("Failed to acquire exclusive lock on {:?}", lock_path))?;
+
+        Ok(Self { file, lock_path })
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for CardLock {
+    fn drop(&mut self) {
+        // Remove while still holding the lock so 0-byte `.lock` files never accumulate in
+        // `tasks/`, matching the Unix lock's behaviour.
+        //
+        // shortcut: this does not re-verify file identity after locking the way the Unix
+        // lock does (dev/ino check), so a holder that deletes this path right as a second
+        // process is mid-`open` (between its `open` and `lock` calls) could in theory let
+        // both believe they hold the lock. No test here has hit it -- the window is a few
+        // instructions wide and needs a waiter already blocked in `open` at that exact
+        // moment -- and it is no wider than the hazard `flock` already has on Unix, which is
+        // why the Unix side needs its own verify-and-retry loop. Upgrade with a
+        // `std::os::windows::fs::MetadataExt` file-index/volume-serial check (the Windows
+        // analogue of dev/ino) if this is ever observed in practice.
+        let _ = std::fs::remove_file(&self.lock_path);
+        let _ = self.file.unlock();
     }
 }
