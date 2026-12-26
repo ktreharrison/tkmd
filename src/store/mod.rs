@@ -99,10 +99,17 @@ fn rewrite_file_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    // Write through a symlink at `path` rather than replacing the link itself: `rename`
+    // repoints whatever directory entry it is given, so without resolving first, a symlinked
+    // config (a common dotfiles setup) would have the symlink replaced by a plain file,
+    // leaving the real target untouched (sourcery: "config symlinks are replaced").
+    let real_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let tmp = path.with_extension(format!(
+    let tmp = real_path.with_extension(format!(
         "toml.tmp-{}-{}-{}",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed),
@@ -117,7 +124,13 @@ fn rewrite_file_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    let renamed = fs::rename(&tmp, path);
+    // Carry over the existing file's permissions (e.g. a hardened 0600) instead of letting the
+    // fresh temp file's umask-derived mode win after the rename (sourcery: "private config
+    // becomes readable"). Best effort: a failure here still lets the write through.
+    if let Ok(meta) = fs::metadata(&real_path) {
+        let _ = fs::set_permissions(&tmp, meta.permissions());
+    }
+    let renamed = fs::rename(&tmp, &real_path);
     if renamed.is_err() {
         let _ = fs::remove_file(&tmp);
     }
@@ -927,12 +940,13 @@ views:
         if let Some(d) = details
             && !d.trim().is_empty()
         {
-            sections.push_str(&format!("\n{}\n", d.trim()));
+            // Multiline variant: details is free-form, often multi-paragraph, text.
+            sections.push_str(&format!("\n{}\n", sanitize_multiline_text(d.trim())));
         }
         if !dod.is_empty() {
             sections.push_str("\n## Definition of Done (DoD)\n");
             for item in &dod {
-                sections.push_str(&format!("- [ ] {}\n", item));
+                sections.push_str(&format!("- [ ] {}\n", sanitize_text(item)));
             }
         }
         if let Some(ev) = &eval {
@@ -1466,6 +1480,9 @@ views:
 
         if let Some(title) = new_title {
             let title = sanitize_text(&title);
+            if title.is_empty() {
+                bail!("Task title cannot be empty");
+            }
             let old_title = card.meta.title.clone();
             card.meta.title = title.clone();
             let old_h1 = format!("# {}", old_title);
@@ -1502,7 +1519,7 @@ views:
             card.meta.dod = new_dod.clone();
             let dod_lines: Vec<String> = new_dod
                 .iter()
-                .map(|item| format!("- [ ] {}", item))
+                .map(|item| format!("- [ ] {}", sanitize_text(item)))
                 .collect();
             let new_dod_block = format!("## Definition of Done (DoD)\n{}", dod_lines.join("\n"));
             if let Some(dod_idx) = card.body.find("## Definition of Done (DoD)") {
@@ -1565,7 +1582,7 @@ views:
         }
 
         if let Some(details) = new_details {
-            card.body = replace_details(&card.body, &details);
+            card.body = replace_details(&card.body, &sanitize_multiline_text(&details));
             changes.push("details replaced".to_string());
             if card.meta.status == TaskStatus::PendingClose {
                 card.meta.status = TaskStatus::InProgress;
@@ -1634,7 +1651,7 @@ views:
                 card.meta.status.as_str()
             );
         }
-        let actor = actor.trim().trim_start_matches('@');
+        let actor = sanitize_text(actor.trim().trim_start_matches('@'));
         let now_ts = Local::now().format("%Y-%m-%d %H:%M").to_string();
         card.body = format!(
             "{}\n- `{}`: {}`{}`: {}",
@@ -1650,7 +1667,7 @@ views:
         self.log_event(
             &card.meta.id,
             "note",
-            actor,
+            &actor,
             session_id,
             Some(&status),
             &status,
@@ -2172,6 +2189,16 @@ pub(crate) fn replace_details(body: &str, details: &str) -> String {
 /// byte this needs to remove and keeps every printable character, including non-ASCII, intact.
 pub fn sanitize_text(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// Like [`sanitize_text`], but keeps `\n`/`\r`/`\t`: for text that is legitimately multi-line
+/// (a whole card body) where only the dangerous bytes — ESC, BEL, other C0/C1 controls — need
+/// to go, not the line structure itself. Stripping `\n` here would collapse a card's details,
+/// DoD list, and log lines into one unreadable line.
+pub fn sanitize_multiline_text(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+        .collect()
 }
 
 pub fn slugify(title: &str) -> String {

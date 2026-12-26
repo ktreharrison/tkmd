@@ -151,6 +151,42 @@ fn test_control_bytes_are_stripped_from_title_owner_and_note() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+/// Sourcery finding: `update_task`'s title sanitization can reduce an all-control-character
+/// title to an empty string; unlike creation, the update path stored it anyway. A blank title
+/// (and blank `# ` heading) must be refused the same way creation already refuses one.
+#[test]
+fn test_update_task_rejects_a_title_that_sanitizes_to_empty() {
+    let (store, tmp) = hardening_store("blanktitle");
+    let card = store
+        .add_task("p1 Real title", None, vec![], None, None)
+        .unwrap();
+
+    let esc = "\u{1b}";
+    let bel = "\u{7}";
+    let res = store.update_task(
+        &card.meta.id,
+        Some(format!("{esc}{bel}")),
+        None,
+        None,
+        None,
+        vec![],
+        None,
+        None,
+    );
+    assert!(
+        res.is_err(),
+        "a title that sanitizes to empty must be refused, not stored blank"
+    );
+    assert!(res.unwrap_err().to_string().contains("empty"));
+
+    // The original title and heading must be untouched.
+    let reloaded = store.find_task(&card.meta.id).unwrap();
+    assert_eq!(reloaded.meta.title, "Real title");
+    assert!(reloaded.body.contains("# Real title"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
 /// Issue #22: rewriting an *existing* file (e.g. `tk init` re-run over a config that's already
 /// there) must never let a concurrent reader observe a half-written file. Exercises the
 /// primitive directly — real separate OS processes reproduced this at an ~8% hit rate in the
@@ -190,21 +226,26 @@ fn test_rewrite_file_atomically_never_exposes_a_torn_write() {
             std::thread::spawn(move || {
                 let mut reads = 0u32;
                 while !stop.load(Ordering::Relaxed) {
-                    if let Ok(content) = fs::read_to_string(&path) {
-                        reads += 1;
-                        assert_eq!(
-                            content.len(),
-                            2000,
-                            "torn write: got {} bytes",
-                            content.len()
-                        );
-                        let first = content.chars().next().unwrap();
-                        assert!(
-                            content.chars().all(|c| c == first),
-                            "torn write: mixed content {:?}",
-                            &content[..content.len().min(40)]
-                        );
-                    }
+                    // A broken rewrite (e.g. remove-then-rename) could briefly make the path
+                    // vanish instead of tearing its content; a read error is that same class
+                    // of defect and must fail the test too, not be silently skipped
+                    // (sourcery finding "missing-file windows go unnoticed").
+                    let content = fs::read_to_string(&path).unwrap_or_else(|e| {
+                        panic!("rewrite made the file unreadable mid-race: {e}")
+                    });
+                    reads += 1;
+                    assert_eq!(
+                        content.len(),
+                        2000,
+                        "torn write: got {} bytes",
+                        content.len()
+                    );
+                    let first = content.chars().next().unwrap();
+                    assert!(
+                        content.chars().all(|c| c == first),
+                        "torn write: mixed content {:?}",
+                        &content[..content.len().min(40)]
+                    );
                 }
                 reads
             })
@@ -219,6 +260,63 @@ fn test_rewrite_file_atomically_never_exposes_a_torn_write() {
         total_reads > 50,
         "too few reads to exercise the race ({}); the race window wasn't tested",
         total_reads
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Sourcery finding: `rename` replaces whatever directory entry it is given, so without
+/// resolving the real target first, rewriting a symlinked config replaces the *symlink* with a
+/// plain file instead of writing through it.
+#[cfg(unix)]
+#[test]
+fn test_rewrite_file_atomically_writes_through_a_symlink() {
+    use std::os::unix::fs::symlink;
+    let tmp = std::env::temp_dir().join(format!("tkmd-rewrite-symlink-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let real = tmp.join("real-config.toml");
+    let link = tmp.join("config.toml");
+    fs::write(&real, "original").unwrap();
+    symlink(&real, &link).unwrap();
+
+    rewrite_file_atomically(&link, "updated").unwrap();
+
+    assert!(
+        link.symlink_metadata().unwrap().file_type().is_symlink(),
+        "the symlink itself must survive the rewrite"
+    );
+    assert_eq!(
+        fs::read_to_string(&real).unwrap(),
+        "updated",
+        "the rewrite must land on the symlink's target"
+    );
+    assert_eq!(fs::read_to_string(&link).unwrap(), "updated");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Sourcery finding: a fresh temp file gets permissions from the process umask, so renaming it
+/// over a config the operator hardened (e.g. `chmod 600`) would widen it back to the umask's
+/// default instead of keeping the existing, tighter mode.
+#[cfg(unix)]
+#[test]
+fn test_rewrite_file_atomically_preserves_existing_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = std::env::temp_dir().join(format!("tkmd-rewrite-perms-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let path = tmp.join("config.toml");
+    fs::write(&path, "original").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    rewrite_file_atomically(&path, "updated").unwrap();
+
+    let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        mode, 0o600,
+        "rewrite must keep the existing file's permissions, got {:o}",
+        mode
     );
 
     let _ = fs::remove_dir_all(&tmp);
