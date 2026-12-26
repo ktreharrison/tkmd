@@ -1433,7 +1433,11 @@ pub fn run() -> Result<()> {
                     card.meta.id,
                     color_owner(&card.meta.owner, 9).trim(),
                     sess_info,
-                    card.meta.title
+                    // Render-time backstop (issue #20 / sourcery-finding-11): `card` is loaded
+                    // from disk by `claim_task`, which only sanitizes the new owner, not a
+                    // pre-existing title -- a card written before this sanitization existed, or
+                    // hand-edited outside `tk`, can still carry a raw control byte here.
+                    crate::store::sanitize_text(&card.meta.title)
                 );
             }
         }
