@@ -3061,3 +3061,35 @@ fn test_ships_to_roundtrip_and_git_ref_check() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_init_obsidian_refuses_invalid_types_json() {
+    let tmp = std::env::temp_dir().join(format!(
+        "tkmd-test-invalid-types-json-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    let obs_dir = tmp.join(".obsidian");
+    fs::create_dir_all(&obs_dir).unwrap();
+    let types_path = obs_dir.join("types.json");
+    let invalid = "{ not valid json";
+    fs::write(&types_path, invalid).unwrap();
+
+    let res = TaskStore::init_workspace(
+        "obsidian",
+        tmp.to_str().unwrap(),
+        "test",
+        "bases/tasks.base",
+        "journals/daily",
+        None,
+        true,
+    );
+    assert!(res.is_err(), "expected error on invalid types.json");
+    assert_eq!(
+        fs::read_to_string(&types_path).unwrap(),
+        invalid,
+        "invalid types.json must not be overwritten"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}

@@ -8,7 +8,7 @@ This file instructs AI agents (Codex, Claude Code, Gemini CLI, Hermes, Cursor, W
 
 - **Zero Daemons, Pure Markdown**: Tasks live as atomic Markdown files (`tasks/tk-XXX-*.md`) with YAML frontmatter.
 - **Harness Engineering**: Autonomous claims are backed by Definition of Done (`--dod`) checklists and automated verification commands (`--eval`).
-- **Human-in-the-Loop Sign-Off**: **AI agents MUST NOT mark tasks as `done` (`tk d`).** Agents must submit finished work to `pending-close` (`tk r`) for human review.
+- **Human-in-the-Loop Sign-Off**: **AI agents MUST NOT mark tasks as `done` (`tk d`).** Agents must submit finished work to `pending-close` (`tk r`) for human review. Note: the interactive terminal check is a workflow harness, not authentication (an agent that allocates a pseudo-terminal can satisfy the terminal check). See [docs/design.md#trust-model](docs/design.md#trust-model).
 - **Session Traceability**: Agents must always attach their active session ID (`-s <session_id>`) so humans can resume their context in 1 keystroke via `tk u <id>`.
 - **Permanent Deliverables**: Tasks are ephemeral; knowledge is permanent. Format all deliverable notes, specifications, and reports as Obsidian clickable `[[wikilinks]]`.
 
@@ -98,7 +98,7 @@ tk r 1 -a <agent-name> -s "<session-id>" -n "Implemented auth middleware. Tests 
 *(MCP equivalent: `task_submit_review({ id: "tk-001", actor: "<agent-name>", note: "..." })`)*
 
 > [!CAUTION]
-> Do not attempt to run `tk d` or `task_complete`. Non-human actors are intercepted by `tkmd`'s guardrail hook and routed to `pending-close`.
+> Do not attempt to run `tk d` or `task_complete`. Non-human actors are intercepted by `tkmd`'s guardrail hook and routed to `pending-close`. Because `tkmd` runs as the same OS user, the terminal check is a workflow harness, not authentication; an agent that allocates a pseudo-terminal can satisfy it. See [docs/design.md#trust-model](docs/design.md#trust-model).
 
 ---
 
@@ -128,5 +128,5 @@ tk dep --aon       # Activity-on-Node diagram with schedule buffers
 ## 5. Shell and Hook Etiquette
 
 - **Non-Interactive Shells**: When using `tk` inside automated scripts or subagents, avoid commands that invoke interactive `$EDITOR` or `fzf` without batch flags. Use `tk set` to update properties programmatically.
-- **Stop Hook Check**: Before terminating an agent turn, ensure you have no tasks lingering in `in-progress`. Either evaluate and submit with `tk r`, or release with `tk set <id> --status ready`.
+- **Stop Hook Check**: Before terminating an agent turn, ensure you have no tasks lingering in `in-progress`. Either evaluate and submit with `tk r`, or hand the task back for a human to reset.
 - **Atomic Concurrency**: `tkmd` uses POSIX `flock` and atomic writes. Multiple agents may safely read and write simultaneously.

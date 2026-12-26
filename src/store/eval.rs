@@ -161,6 +161,7 @@ pub(crate) fn run_with_timeout_input(
 }
 
 #[cfg(unix)]
+// SAFETY: Matches the POSIX `int kill(pid_t pid, int sig)` libc signature (`pid_t` is `i32` on supported Unix targets).
 unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
 }
@@ -170,6 +171,7 @@ fn kill_process_tree(child: &mut std::process::Child) {
     {
         const SIGKILL: i32 = 9;
         // The child leads its own process group, so -pid reaches everything it spawned.
+        // SAFETY: `kill` does not dereference pointers; negative PID targets the child's process group created via `process_group(0)`.
         unsafe { kill(-(child.id() as i32), SIGKILL) };
     }
     #[cfg(windows)]
