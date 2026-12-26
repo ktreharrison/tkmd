@@ -231,6 +231,20 @@ fn handle_message(store: &TaskStore, payload: &str) -> Option<Value> {
                         }
                     },
                     {
+                        "name": "task_dod_check",
+                        "description": "Check or uncheck an individual Definition of Done (DoD) item by its 1-based index.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string", "description": "Task ID (e.g. tk-001)" },
+                                "index": { "type": "integer", "minimum": 1, "description": "1-based DoD item index" },
+                                "checked": { "type": "boolean", "description": "Whether the item is checked (default: true)" },
+                                "actor": { "type": "string", "description": "Who is updating the DoD item (default: agent)" }
+                            },
+                            "required": ["id", "index"]
+                        }
+                    },
+                    {
                         "name": "task_cpm",
                         "description": "Calculate Critical Path Method (CPM) metrics (ES, EF, LS, LF, Buffer, project duration, critical path) for active tasks without diagrams.",
                         "inputSchema": {
@@ -276,7 +290,7 @@ fn handle_message(store: &TaskStore, payload: &str) -> Option<Value> {
 }
 
 /// What an agent needs to pick and route work, without the card body. Empty fields are omitted.
-fn card_summary(c: &crate::model::TaskCard) -> Value {
+pub(crate) fn card_summary(c: &crate::model::TaskCard) -> Value {
     let m = &c.meta;
     let mut v = json!({
         "id": m.id,
@@ -445,6 +459,30 @@ fn handle_tool_call(store: &TaskStore, name: &str, args: &Value) -> Result<Strin
             let note = args.get("note").and_then(|v| v.as_str());
             let card = store.complete_task(id, actor, note)?;
             Ok(serde_json::to_string_pretty(&card)?)
+        }
+        "task_dod_check" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let raw_index = args
+                .get("index")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| anyhow::anyhow!("index must be a positive integer"))?;
+            let index = usize::try_from(raw_index)
+                .map_err(|_| anyhow::anyhow!("index {} out of range", raw_index))?;
+            let checked = args
+                .get("checked")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let actor = args
+                .get("actor")
+                .and_then(|v| v.as_str())
+                .unwrap_or("agent");
+            let card = store.set_dod_item_checked(id, index, checked, actor)?;
+            Ok(serde_json::to_string_pretty(&json!({
+                "id": card.meta.id,
+                "index": index,
+                "checked": checked,
+                "card": card
+            }))?)
         }
         "task_cpm" => {
             let cards = store.list_all()?;
@@ -690,6 +728,109 @@ mod tests {
                 r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
             )
             .is_none()
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_mcp_task_dod_check() {
+        let (store, tmp) = setup_test_store("dod-check");
+        store
+            .add_task(
+                "p1 test dod",
+                None,
+                vec!["First item".into(), "Second item".into()],
+                None,
+                None,
+            )
+            .unwrap();
+
+        let checked = handle_tool_call(
+            &store,
+            "task_dod_check",
+            &json!({"id": "tk-001", "index": 2, "actor": "claude"}),
+        )
+        .unwrap();
+        let val: Value = serde_json::from_str(&checked).unwrap();
+        assert_eq!(val["checked"], true);
+        let body = val["card"]["body"].as_str().unwrap();
+        assert!(body.contains("- [ ] First item"), "body: {body}");
+        assert!(body.contains("- [x] Second item"), "body: {body}");
+        assert_eq!(val["card"]["dod"][0], "First item");
+        assert_eq!(val["card"]["dod"][1], "[x] Second item");
+
+        let unchecked = handle_tool_call(
+            &store,
+            "task_dod_check",
+            &json!({"id": "tk-001", "index": 2, "checked": false, "actor": "claude"}),
+        )
+        .unwrap();
+        let val2: Value = serde_json::from_str(&unchecked).unwrap();
+        assert_eq!(val2["checked"], false);
+        assert!(
+            val2["card"]["body"]
+                .as_str()
+                .unwrap()
+                .contains("- [ ] Second item")
+        );
+        assert_eq!(val2["card"]["dod"][1], "Second item");
+
+        // Out-of-range indices rejected before closing.
+        assert!(
+            handle_tool_call(
+                &store,
+                "task_dod_check",
+                &json!({"id": "tk-001", "index": 0})
+            )
+            .is_err()
+        );
+        assert!(
+            handle_tool_call(
+                &store,
+                "task_dod_check",
+                &json!({"id": "tk-001", "index": 3})
+            )
+            .is_err()
+        );
+
+        // Toggling a DoD item on a pending-close task invalidates the review and returns to in-progress.
+        store.claim_task("tk-001", "claude", None, false).unwrap();
+        store
+            .submit_for_review("tk-001", "claude", Some("done"), None)
+            .unwrap();
+        let after_rev_toggle = handle_tool_call(
+            &store,
+            "task_dod_check",
+            &json!({"id": "tk-001", "index": 1, "actor": "claude"}),
+        )
+        .unwrap();
+        let val3: Value = serde_json::from_str(&after_rev_toggle).unwrap();
+        assert_eq!(val3["card"]["status"], "in-progress");
+        assert!(val3["card"].get("receipt").is_none());
+
+        // Completed tasks reject DoD toggles.
+        store
+            .submit_for_review("tk-001", "claude", Some("re-submitted"), None)
+            .unwrap();
+        let pending_card = store.find_task("tk-001").unwrap();
+        store
+            .complete_task_confirmed(
+                "tk-001",
+                "ken",
+                None,
+                crate::store::Approval::Interactive,
+                pending_card.meta.receipt.as_ref(),
+                false,
+            )
+            .unwrap();
+        assert!(
+            handle_tool_call(
+                &store,
+                "task_dod_check",
+                &json!({"id": "tk-001", "index": 1, "checked": false, "actor": "claude"}),
+            )
+            .is_err(),
+            "done tasks must reject DoD toggles"
         );
         let _ = fs::remove_dir_all(&tmp);
     }

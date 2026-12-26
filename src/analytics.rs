@@ -1,5 +1,5 @@
 use crate::ansi::Ansi;
-use crate::model::{TaskCard, TaskStatus};
+use crate::model::{TaskCard, TaskEvent, TaskStatus};
 use crate::store::TaskStore;
 use anyhow::Result;
 use chrono::{DateTime, FixedOffset, Local};
@@ -161,12 +161,24 @@ fn truncate_vis(s: &str, max_chars: usize) -> String {
 }
 
 /// Render `tk history [id]` (alias `tk h`) — chronological event timeline with step deltas.
-pub fn print_history(
-    store: &TaskStore,
-    id_filter: Option<&str>,
-    limit: usize,
-    term_w: usize,
-) -> Result<()> {
+#[derive(Debug, Clone, Serialize)]
+pub struct HistoryEntryJson {
+    pub timestamp: String,
+    pub id: String,
+    pub action: String,
+    pub actor: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub from_status: Option<String>,
+    pub to_status: String,
+    pub eval_passed: Option<bool>,
+    pub delta: String,
+    pub title: String,
+}
+
+type HistoryRow = (TaskEvent, Option<DateTime<FixedOffset>>, String);
+
+fn collect_history_rows(store: &TaskStore, id_filter: Option<&str>) -> Result<Vec<HistoryRow>> {
     let events = store.read_events()?;
     let norm_filter = id_filter.map(|q| {
         if let Ok(n) = q.parse::<u32>() {
@@ -200,6 +212,46 @@ pub fn print_history(
         }
         rows.push((ev, parsed_ts, delta_str));
     }
+
+    Ok(rows)
+}
+
+pub fn build_history_json(
+    store: &TaskStore,
+    id_filter: Option<&str>,
+    limit: usize,
+) -> Result<Vec<HistoryEntryJson>> {
+    let rows = collect_history_rows(store, id_filter)?;
+    let start = rows.len().saturating_sub(limit);
+    Ok(rows[start..]
+        .iter()
+        .map(|(ev, _, delta)| HistoryEntryJson {
+            timestamp: ev.timestamp.clone(),
+            id: ev.id.clone(),
+            action: ev.action.clone(),
+            actor: ev.actor.clone(),
+            session_id: ev.session_id.clone(),
+            from_status: ev.from_status.clone(),
+            to_status: ev.to_status.clone(),
+            eval_passed: ev.eval_passed,
+            delta: delta.clone(),
+            title: ev.title.clone(),
+        })
+        .collect())
+}
+
+pub fn print_history_json(store: &TaskStore, id_filter: Option<&str>, limit: usize) -> Result<()> {
+    let entries = build_history_json(store, id_filter, limit)?;
+    print_json_value(&entries, false)
+}
+
+pub fn print_history(
+    store: &TaskStore,
+    id_filter: Option<&str>,
+    limit: usize,
+    term_w: usize,
+) -> Result<()> {
+    let rows = collect_history_rows(store, id_filter)?;
 
     if rows.is_empty() {
         println!("{DIM}  No history events recorded yet.{RESET}");
@@ -282,28 +334,55 @@ pub fn print_history(
     Ok(())
 }
 
-/// Render `tk stats` (alias `tk st`) — Queueing metrics, durations, splits, eval yield, and insights.
-pub fn print_stats(store: &TaskStore, term_w: usize) -> Result<()> {
-    let cards = store.list_all()?;
-    let events = store.read_events()?;
-    let now = Local::now().fixed_offset();
+#[derive(Debug, Clone, Serialize)]
+pub struct StatsReport {
+    pub total: usize,
+    pub active_wip: usize,
+    pub status_counts: std::collections::BTreeMap<String, usize>,
+    pub owner_counts: std::collections::BTreeMap<String, usize>,
+    pub category_counts: std::collections::BTreeMap<String, usize>,
+    pub with_eval: usize,
+    pub with_dod: usize,
+    pub agent_without_session: usize,
+    pub eval_runs: usize,
+    pub eval_passes: usize,
+    pub queue_wait_mean_secs: Option<i64>,
+    pub active_duration_mean_secs: Option<i64>,
+    pub active_duration_p50_secs: Option<i64>,
+    pub active_duration_p90_secs: Option<i64>,
+    pub active_duration_tpm90_secs: Option<i64>,
+    pub active_review_wait_mean_secs: Option<i64>,
+    pub active_review_wait_count: usize,
+    pub completed_review_wait_mean_secs: Option<i64>,
+    pub completed_review_wait_count: usize,
+    pub completion_time_mean_secs: Option<i64>,
+    pub completion_time_p50_secs: Option<i64>,
+    pub completion_time_p90_secs: Option<i64>,
+    pub completion_time_tpm90_secs: Option<i64>,
+}
 
+/// Compute telemetry statistics from cards and event history at a fixed reference timestamp.
+pub fn compute_stats_from_data(
+    cards: &[TaskCard],
+    events: &[TaskEvent],
+    default_owner: &str,
+    now: DateTime<FixedOffset>,
+) -> StatsReport {
     let total = cards.len();
-    if total == 0 {
-        println!("{DIM}  No tasks found to compute statistics.{RESET}");
-        return Ok(());
-    }
-
-    // 1. Status counts
-    let mut status_counts: HashMap<&str, usize> = HashMap::new();
-    let mut owner_counts: HashMap<String, usize> = HashMap::new();
-    let mut cat_counts: HashMap<String, usize> = HashMap::new();
+    let mut status_counts: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    let mut owner_counts: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    let mut category_counts: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
     let mut with_eval = 0usize;
     let mut with_dod = 0usize;
     let mut agent_without_session = 0usize;
 
-    for c in &cards {
-        *status_counts.entry(c.meta.status.as_str()).or_insert(0) += 1;
+    for c in cards {
+        *status_counts
+            .entry(c.meta.status.as_str().to_string())
+            .or_insert(0) += 1;
         *owner_counts.entry(c.meta.owner.to_lowercase()).or_insert(0) += 1;
 
         let cat = c
@@ -312,7 +391,7 @@ pub fn print_stats(store: &TaskStore, term_w: usize) -> Result<()> {
             .clone()
             .or_else(|| c.meta.topic.first().map(|t| format!("#{}", t)))
             .unwrap_or_else(|| "uncategorized".to_string());
-        *cat_counts.entry(cat).or_insert(0) += 1;
+        *category_counts.entry(cat).or_insert(0) += 1;
 
         if c.meta.eval.is_some() {
             with_eval += 1;
@@ -320,12 +399,7 @@ pub fn print_stats(store: &TaskStore, term_w: usize) -> Result<()> {
         if !c.meta.dod.is_empty() {
             with_dod += 1;
         }
-        if !c
-            .meta
-            .owner
-            .eq_ignore_ascii_case(&store.config.default_owner)
-            && c.meta.session_id.is_none()
-        {
+        if !c.meta.owner.eq_ignore_ascii_case(default_owner) && c.meta.session_id.is_none() {
             agent_without_session += 1;
         }
     }
@@ -337,13 +411,14 @@ pub fn print_stats(store: &TaskStore, term_w: usize) -> Result<()> {
 
     let mut queue_waits: Vec<i64> = Vec::new(); // created -> claimed
     let mut active_durations: Vec<i64> = Vec::new(); // claimed -> pending-close (or done)
-    let mut review_waits: Vec<i64> = Vec::new(); // pending-close -> done (or now)
+    let mut completed_review_waits: Vec<i64> = Vec::new(); // historical pending-close -> done
+    let mut active_review_waits: Vec<i64> = Vec::new(); // currently pending-close -> now
     let mut completion_times: Vec<i64> = Vec::new(); // created/claimed -> completed
 
     let mut eval_runs = 0usize;
     let mut eval_passes = 0usize;
 
-    for ev in &events {
+    for ev in events {
         let Some(ts) = DateTime::parse_from_rfc3339(&ev.timestamp).ok() else {
             continue;
         };
@@ -371,7 +446,7 @@ pub fn print_stats(store: &TaskStore, term_w: usize) -> Result<()> {
             }
             "completed" => {
                 if let Some(rev_ts) = review_at.get(&ev.id) {
-                    review_waits.push((ts - *rev_ts).num_seconds().max(0));
+                    completed_review_waits.push((ts - *rev_ts).num_seconds().max(0));
                 } else if let Some(cl_ts) = claimed_at.get(&ev.id) {
                     active_durations.push((ts - *cl_ts).num_seconds().max(0));
                 }
@@ -384,12 +459,12 @@ pub fn print_stats(store: &TaskStore, term_w: usize) -> Result<()> {
         }
     }
 
-    // Include currently waiting `pending-close` tasks in Sign-Off Wait Time
-    for c in &cards {
+    // Track active waiting age for tasks currently in `pending-close` separately from historical completed waits
+    for c in cards {
         if c.meta.status == TaskStatus::PendingClose
             && let Some(rev_ts) = review_at.get(&c.meta.id)
         {
-            review_waits.push((now - *rev_ts).num_seconds().max(0));
+            active_review_waits.push((now - *rev_ts).num_seconds().max(0));
         }
     }
 
@@ -426,52 +501,127 @@ pub fn print_stats(store: &TaskStore, term_w: usize) -> Result<()> {
         }
     };
 
-    let avg_queue_wait = avg(&queue_waits)
+    let wip = *status_counts.get("in-progress").unwrap_or(&0);
+    let rev = *status_counts.get("pending-close").unwrap_or(&0);
+
+    StatsReport {
+        total,
+        active_wip: wip + rev,
+        status_counts,
+        owner_counts,
+        category_counts,
+        with_eval,
+        with_dod,
+        agent_without_session,
+        eval_runs,
+        eval_passes,
+        queue_wait_mean_secs: avg(&queue_waits),
+        active_duration_mean_secs: avg(&active_durations),
+        active_duration_p50_secs: percentile(&active_durations, 50.0),
+        active_duration_p90_secs: percentile(&active_durations, 90.0),
+        active_duration_tpm90_secs: tpm90(&active_durations),
+        active_review_wait_mean_secs: avg(&active_review_waits),
+        active_review_wait_count: active_review_waits.len(),
+        completed_review_wait_mean_secs: avg(&completed_review_waits),
+        completed_review_wait_count: completed_review_waits.len(),
+        completion_time_mean_secs: avg(&completion_times),
+        completion_time_p50_secs: percentile(&completion_times, 50.0),
+        completion_time_p90_secs: percentile(&completion_times, 90.0),
+        completion_time_tpm90_secs: tpm90(&completion_times),
+    }
+}
+
+/// Render `tk stats --json` as structured telemetry JSON.
+pub fn print_stats_json(store: &TaskStore) -> Result<()> {
+    let cards = store.list_all()?;
+    let events = store.read_events()?;
+    let now = Local::now().fixed_offset();
+    let report = compute_stats_from_data(&cards, &events, &store.config.default_owner, now);
+    print_json_value(&report, false)
+}
+
+/// Render `tk stats` (alias `tk st`) — Queueing metrics, durations, splits, eval yield, and insights.
+pub fn print_stats(store: &TaskStore, term_w: usize) -> Result<()> {
+    let cards = store.list_all()?;
+    let events = store.read_events()?;
+    let now = Local::now().fixed_offset();
+
+    let report = compute_stats_from_data(&cards, &events, &store.config.default_owner, now);
+    let total = report.total;
+    if total == 0 {
+        println!("{DIM}  No tasks found to compute statistics.{RESET}");
+        return Ok(());
+    }
+
+    let avg_queue_wait = report
+        .queue_wait_mean_secs
         .map(format_duration_secs)
         .unwrap_or_else(|| "n/a".to_string());
-    let avg_active_dur = avg(&active_durations)
+    let avg_active_dur = report
+        .active_duration_mean_secs
         .map(format_duration_secs)
         .unwrap_or_else(|| "n/a".to_string());
-    let avg_review_wait = avg(&review_waits)
+    let avg_active_review_wait = report
+        .active_review_wait_mean_secs
+        .map(format_duration_secs)
+        .unwrap_or_else(|| "n/a".to_string());
+    let avg_completed_review_wait = report
+        .completed_review_wait_mean_secs
         .map(format_duration_secs)
         .unwrap_or_else(|| "n/a".to_string());
 
     // Mean, P50, P90, and TPM90 execution durations
-    let active_p50 = percentile(&active_durations, 50.0)
+    let active_p50 = report
+        .active_duration_p50_secs
         .map(format_duration_secs)
         .unwrap_or_else(|| "n/a".to_string());
-    let active_p90 = percentile(&active_durations, 90.0)
+    let active_p90 = report
+        .active_duration_p90_secs
         .map(format_duration_secs)
         .unwrap_or_else(|| "n/a".to_string());
-    let active_tpm90 = tpm90(&active_durations)
+    let active_tpm90 = report
+        .active_duration_tpm90_secs
         .map(format_duration_secs)
         .unwrap_or_else(|| "n/a".to_string());
 
     // Mean Time to Complete (MTTC / Lead Time)
-    let mttc_mean = avg(&completion_times)
+    let mttc_mean = report
+        .completion_time_mean_secs
         .map(format_duration_secs)
         .unwrap_or_else(|| "n/a (0 closed)".to_string());
-    let mttc_p50 = percentile(&completion_times, 50.0)
+    let mttc_p50 = report
+        .completion_time_p50_secs
         .map(format_duration_secs)
         .unwrap_or_else(|| "n/a".to_string());
-    let mttc_p90 = percentile(&completion_times, 90.0)
+    let mttc_p90 = report
+        .completion_time_p90_secs
         .map(format_duration_secs)
         .unwrap_or_else(|| "n/a".to_string());
-    let mttc_tpm90 = tpm90(&completion_times)
+    let mttc_tpm90 = report
+        .completion_time_tpm90_secs
         .map(format_duration_secs)
         .unwrap_or_else(|| "n/a".to_string());
 
-    let rdy = *status_counts.get("ready").unwrap_or(&0);
-    let wip = *status_counts.get("in-progress").unwrap_or(&0);
-    let rev = *status_counts.get("pending-close").unwrap_or(&0);
-    let blk = *status_counts.get("blocked").unwrap_or(&0);
-    let don = *status_counts.get("done").unwrap_or(&0);
-
-    let active_wip = wip + rev; // Active WIP (L)
+    let rdy = *report.status_counts.get("ready").unwrap_or(&0);
+    let wip = *report.status_counts.get("in-progress").unwrap_or(&0);
+    let rev = *report.status_counts.get("pending-close").unwrap_or(&0);
+    let blk = *report.status_counts.get("blocked").unwrap_or(&0);
+    let don = *report.status_counts.get("done").unwrap_or(&0);
+    let active_wip = report.active_wip;
+    let with_eval = report.with_eval;
+    let with_dod = report.with_dod;
+    let agent_without_session = report.agent_without_session;
+    let eval_runs = report.eval_runs;
+    let eval_passes = report.eval_passes;
+    let owner_counts = report.owner_counts;
+    let cat_counts = report.category_counts;
 
     // Little's Law calculation: L = λ * W
-    // Average Cycle Time (W) = Active Execution Duration + Sign-Off Wait Time
-    let mean_w_secs = match (avg(&active_durations), avg(&review_waits)) {
+    // Average Cycle Time (W) = Active Execution Duration + Historical Sign-Off Wait Time (or active if none closed)
+    let review_w_for_law = report
+        .completed_review_wait_mean_secs
+        .or(report.active_review_wait_mean_secs);
+    let mean_w_secs = match (report.active_duration_mean_secs, review_w_for_law) {
         (Some(act), Some(rev_w)) => Some(act + rev_w),
         (Some(act), None) => Some(act),
         (None, Some(rev_w)) => Some(rev_w),
@@ -532,7 +682,8 @@ pub fn print_stats(store: &TaskStore, term_w: usize) -> Result<()> {
         "   • {BOLD}Execution Duration{RESET} (`claimed` → `review`): mean {ORANGE}{avg_active_dur}{RESET} {DIM}· P50: {active_p50} · P90: {active_p90} · TPM90: {active_tpm90}{RESET}"
     );
     println!(
-        "   • {BOLD}Sign-Off Wait{RESET} (`pending-close` age):      mean {PURPLE}{avg_review_wait}{RESET}"
+        "   • {BOLD}Sign-Off Wait{RESET} (active `pending-close`):    mean {PURPLE}{avg_active_review_wait}{RESET} {DIM}· historical ({}): {avg_completed_review_wait}{RESET}",
+        report.completed_review_wait_count
     );
     println!(
         "   • {BOLD}Mean Time to Complete (MTTC){RESET}:        mean {GREEN}{mttc_mean}{RESET} {DIM}· P50: {mttc_p50} · P90: {mttc_p90} · TPM90: {mttc_tpm90}{RESET}"
@@ -586,7 +737,7 @@ pub fn print_stats(store: &TaskStore, term_w: usize) -> Result<()> {
     println!("\n{BOLD}6. 💡 Actionable Insights & Opportunities{RESET}");
     if rev > 0 {
         println!(
-            "   {PURPLE}🔍 Sign-Off Bottleneck:{RESET} {BOLD}{rev}{RESET} task(s) are waiting in `pending-close` (avg wait: {avg_review_wait}). Run `tk d <id>` to close."
+            "   {PURPLE}🔍 Sign-Off Bottleneck:{RESET} {BOLD}{rev}{RESET} task(s) are waiting in `pending-close` (avg active wait: {avg_active_review_wait}). Run `tk d <id>` to close."
         );
     }
     if with_eval < total {
@@ -940,6 +1091,121 @@ pub fn compute_cpm(all_cards: &[TaskCard]) -> CpmAnalysis {
     }
 }
 
+/// Format the critical path so `➔` only connects actual dependency edges.
+/// Independent parallel critical tasks are separated by `, `.
+pub fn format_critical_path(critical_path: &[String], schedule: &[CpmTaskSchedule]) -> String {
+    if critical_path.is_empty() {
+        return "None".to_string();
+    }
+    let crit_set: std::collections::HashSet<&str> =
+        critical_path.iter().map(|s| s.as_str()).collect();
+    let sched_map: HashMap<&str, &CpmTaskSchedule> =
+        schedule.iter().map(|t| (t.id.as_str(), t)).collect();
+
+    let mut succs: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut in_deg: HashMap<&str, usize> = HashMap::new();
+    let mut has_edge = false;
+
+    for id in critical_path {
+        in_deg.entry(id.as_str()).or_insert(0);
+    }
+    for id in critical_path {
+        if let Some(t) = sched_map.get(id.as_str()) {
+            for dep in &t.blocked_by {
+                if crit_set.contains(dep.as_str()) {
+                    succs.entry(dep.as_str()).or_default().push(id.as_str());
+                    *in_deg.entry(id.as_str()).or_insert(0) += 1;
+                    has_edge = true;
+                }
+            }
+        }
+    }
+
+    if !has_edge {
+        return critical_path.join(", ");
+    }
+
+    // Order successors deterministically by their appearance in `critical_path`.
+    let order: HashMap<&str, usize> = critical_path
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.as_str(), i))
+        .collect();
+    for s_list in succs.values_mut() {
+        s_list.sort_by_key(|id| order.get(id).copied().unwrap_or(usize::MAX));
+    }
+
+    let mut chains: Vec<String> = Vec::new();
+    let mut reached: std::collections::HashSet<&str> = std::collections::HashSet::new();
+
+    fn dfs_paths<'a>(
+        node: &'a str,
+        succs: &HashMap<&'a str, Vec<&'a str>>,
+        path: &mut Vec<&'a str>,
+        in_stack: &mut std::collections::HashSet<&'a str>,
+        reached: &mut std::collections::HashSet<&'a str>,
+        chains: &mut Vec<String>,
+    ) {
+        reached.insert(node);
+        let nexts: Vec<&'a str> = succs
+            .get(node)
+            .map(|list| {
+                list.iter()
+                    .copied()
+                    .filter(|n| !in_stack.contains(n))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if nexts.is_empty() {
+            chains.push(path.join(" ➔ "));
+            return;
+        }
+        for next in nexts {
+            path.push(next);
+            in_stack.insert(next);
+            dfs_paths(next, succs, path, in_stack, reached, chains);
+            in_stack.remove(next);
+            path.pop();
+        }
+    }
+
+    // Enumerate every maximal directed path starting from roots (zero critical predecessors).
+    for id in critical_path {
+        let start = id.as_str();
+        if *in_deg.get(start).unwrap_or(&0) == 0 {
+            let mut path = vec![start];
+            let mut in_stack = std::collections::HashSet::from([start]);
+            dfs_paths(
+                start,
+                &succs,
+                &mut path,
+                &mut in_stack,
+                &mut reached,
+                &mut chains,
+            );
+        }
+    }
+
+    // Cover any remaining cyclic components with no zero-in-degree root.
+    for id in critical_path {
+        let start = id.as_str();
+        if !reached.contains(start) {
+            let mut path = vec![start];
+            let mut in_stack = std::collections::HashSet::from([start]);
+            dfs_paths(
+                start,
+                &succs,
+                &mut path,
+                &mut in_stack,
+                &mut reached,
+                &mut chains,
+            );
+        }
+    }
+
+    chains.join(", ")
+}
+
 pub fn generate_cpm_summary_short(
     duration: &str,
     critical_path: &[String],
@@ -952,11 +1218,7 @@ pub fn generate_cpm_summary_short(
     let crit_count = schedule.iter().filter(|t| t.is_critical).count();
     let blocked_tasks: Vec<_> = schedule.iter().filter(|t| t.status == "blocked").collect();
 
-    let path_str = if critical_path.is_empty() {
-        "None".to_string()
-    } else {
-        critical_path.join(" ➔ ")
-    };
+    let path_str = format_critical_path(critical_path, schedule);
 
     let mut summary = format!(
         "Project duration: {}. Critical path: {}. {} of {} tasks are critical with zero buffer.",
@@ -990,11 +1252,13 @@ pub fn generate_cpm_summary_long(
     }
 
     let mut s = String::new();
-    s.push_str(&format!("{DIM}================================================================================{RESET}\n"));
-    s.push_str(&format!(
-        "{BOLD_WHITE}CRITICAL PATH METHOD (CPM) PROJECT SCHEDULE ANALYSIS{RESET}\n"
-    ));
-    s.push_str(&format!("{DIM}================================================================================{RESET}\n\n"));
+    s.push_str(
+        "================================================================================\n",
+    );
+    s.push_str("CRITICAL PATH METHOD (CPM) PROJECT SCHEDULE ANALYSIS\n");
+    s.push_str(
+        "================================================================================\n\n",
+    );
 
     let total = schedule.len();
     let critical_tasks: Vec<&CpmTaskSchedule> = schedule.iter().filter(|t| t.is_critical).collect();
@@ -1002,14 +1266,11 @@ pub fn generate_cpm_summary_long(
     let blocked_tasks: Vec<&CpmTaskSchedule> =
         schedule.iter().filter(|t| t.status == "blocked").collect();
 
-    s.push_str(&format!("{BOLD_WHITE}1. EXECUTIVE SUMMARY{RESET}\n"));
-    s.push_str(&format!(
-        "- Total Project Duration: {BOLD}{}{RESET}\n",
-        duration
-    ));
+    s.push_str("1. EXECUTIVE SUMMARY\n");
+    s.push_str(&format!("- Total Project Duration: {}\n", duration));
     s.push_str(&format!("- Total Active Tasks: {}\n", total));
     s.push_str(&format!(
-        "- Critical Path Tasks: {BOLD}{RED}{}{RESET} ({:.0}% of project)\n",
+        "- Critical Path Tasks: {} ({:.0}% of project)\n",
         critical_tasks.len(),
         (critical_tasks.len() as f64 / total as f64) * 100.0
     ));
@@ -1018,16 +1279,14 @@ pub fn generate_cpm_summary_long(
         float_tasks.len()
     ));
 
-    s.push_str(&format!(
-        "{BOLD_WHITE}2. CRITICAL PATH EXECUTION CHAIN (ZERO FLOAT){RESET}\n"
-    ));
+    s.push_str("2. CRITICAL PATH EXECUTION CHAIN (ZERO FLOAT)\n");
     s.push_str("Any delay to these tasks directly delays project completion:\n");
     if critical_tasks.is_empty() {
         s.push_str("- None detected.\n");
     } else {
         for t in &critical_tasks {
             s.push_str(&format!(
-                "- {BOLD}{AQUA}{}{RESET} [{}] \"{}\"\n  Dur: {} | ES: {} · EF: {} | Owner: @{}\n",
+                "- {} [{}] \"{}\"\n  Dur: {} | ES: {} · EF: {} | Owner: @{}\n",
                 t.id,
                 t.status,
                 t.title,
@@ -1038,20 +1297,18 @@ pub fn generate_cpm_summary_long(
             ));
         }
         s.push_str(&format!(
-            "\nSequence: {BOLD}{RED}{}{RESET}\n\n",
-            critical_path.join(" ➔ ")
+            "\nSequence: {}\n\n",
+            format_critical_path(critical_path, schedule)
         ));
     }
 
-    s.push_str(&format!(
-        "{BOLD_WHITE}3. BOTTLENECK & DEPENDENCY ANALYSIS{RESET}\n"
-    ));
+    s.push_str("3. BOTTLENECK & DEPENDENCY ANALYSIS\n");
     if blocked_tasks.is_empty() {
         s.push_str("- No tasks are currently in blocked status.\n\n");
     } else {
         for t in &blocked_tasks {
             s.push_str(&format!(
-                "- {BOLD}{RED}{}{RESET} is BLOCKED. Requires {} to complete first.\n",
+                "- {} is BLOCKED. Requires {} to complete first.\n",
                 t.id,
                 t.blocked_by.join(" and ")
             ));
@@ -1059,15 +1316,13 @@ pub fn generate_cpm_summary_long(
         s.push('\n');
     }
 
-    s.push_str(&format!(
-        "{BOLD_WHITE}4. SCHEDULE BUFFERS (FLOAT / BUFFER){RESET}\n"
-    ));
+    s.push_str("4. SCHEDULE BUFFERS (FLOAT / BUFFER)\n");
     if float_tasks.is_empty() {
         s.push_str("- No tasks have buffer. All tasks operate on the critical edge.\n\n");
     } else {
         for t in &float_tasks {
             s.push_str(&format!(
-                "- {BOLD}{AQUA}{}{RESET}: \"{}\"\n  Buffer: {GREEN}{}{RESET} | ES: {} · LS: {}\n",
+                "- {}: \"{}\"\n  Buffer: {} | ES: {} · LS: {}\n",
                 t.id,
                 t.title,
                 t.buffer_display,
@@ -1078,9 +1333,7 @@ pub fn generate_cpm_summary_long(
         s.push('\n');
     }
 
-    s.push_str(&format!(
-        "{BOLD_WHITE}5. ACTION PLAN FOR AGENTS AND HUMANS{RESET}\n"
-    ));
+    s.push_str("5. ACTION PLAN FOR AGENTS AND HUMANS\n");
     let mut step = 1;
     let pending_close_tasks: Vec<_> = schedule
         .iter()
@@ -1089,7 +1342,7 @@ pub fn generate_cpm_summary_long(
     if !pending_close_tasks.is_empty() {
         let p_ids: Vec<_> = pending_close_tasks
             .iter()
-            .map(|t| format!("{BOLD}{AQUA}{}{RESET} (@{})", t.id, t.owner))
+            .map(|t| format!("{} (@{})", t.id, t.owner))
             .collect();
         s.push_str(&format!(
             "{}. Human sign-off: review and close tasks in pending-close: {}.\n",
@@ -1117,7 +1370,7 @@ pub fn generate_cpm_summary_long(
     if !in_progress_tasks.is_empty() {
         let ip_ids: Vec<_> = in_progress_tasks
             .iter()
-            .map(|t| format!("{BOLD}{AQUA}{}{RESET} (@{})", t.id, t.owner))
+            .map(|t| format!("{} (@{})", t.id, t.owner))
             .collect();
         s.push_str(&format!(
             "{}. Active Work: Focus execution on in-progress tasks: {}.\n",
@@ -1125,7 +1378,9 @@ pub fn generate_cpm_summary_long(
             ip_ids.join(", ")
         ));
     }
-    s.push_str(&format!("{DIM}================================================================================{RESET}\n"));
+    s.push_str(
+        "================================================================================\n",
+    );
 
     s
 }
@@ -1213,10 +1468,8 @@ pub fn colorize_json(s: &str) -> String {
 }
 
 pub fn print_json_value<T: serde::Serialize>(val: &T, force_color: bool) -> anyhow::Result<()> {
-    use std::io::IsTerminal;
     let json_str = serde_json::to_string_pretty(val)?;
-    let should_color =
-        (std::io::stdout().is_terminal() || force_color) && std::env::var("NO_COLOR").is_err();
+    let should_color = force_color && std::env::var("NO_COLOR").is_err();
     if should_color {
         crate::ansi::set_enabled(true);
         println!("{}", colorize_json(&json_str));
@@ -1424,7 +1677,7 @@ pub fn render_terminal_gantt(analysis: &CpmAnalysis, term_w: usize) {
     if !analysis.critical_path.is_empty() {
         println!(
             "  {BOLD}Critical Path:{RESET}    {BOLD}{RED}{}{RESET}",
-            analysis.critical_path.join(" ➔ ")
+            format_critical_path(&analysis.critical_path, &analysis.schedule)
         );
     }
     println!(
@@ -1679,7 +1932,7 @@ pub fn render_terminal_aon(analysis: &CpmAnalysis, term_w: usize, project_filter
     if !analysis.critical_path.is_empty() {
         println!(
             "  {BOLD}Critical Path:{RESET}    {BOLD}{RED}{}{RESET}",
-            analysis.critical_path.join(" ➔ ")
+            format_critical_path(&analysis.critical_path, &analysis.schedule)
         );
     }
     println!();
@@ -2017,5 +2270,170 @@ mod tests {
         assert!(colored.contains("\x1b[38;2;209;154;102m2\x1b[0m"));
         assert!(colored.contains("\x1b[38;2;198;120;221mtrue\x1b[0m"));
         assert!(colored.contains("\x1b[38;2;152;195;121m\"ken\"\x1b[0m"));
+    }
+
+    #[test]
+    fn test_cpm_json_has_no_ansi_escapes() {
+        let cards = vec![
+            make_test_card("tk-001", "Alpha", "2026-10-01", Some("2026-10-02"), vec![]),
+            make_test_card(
+                "tk-002",
+                "Beta",
+                "2026-10-02",
+                Some("2026-10-04"),
+                vec!["tk-001"],
+            ),
+        ];
+        let analysis = compute_cpm(&cards);
+        let json = serde_json::to_string_pretty(&analysis).expect("serialize CPM analysis");
+        assert!(
+            !json.contains('\x1b'),
+            "CPM JSON must not contain ANSI escape bytes, got: {json}"
+        );
+        assert!(
+            !analysis.summary_long.contains('\x1b'),
+            "summary_long must not contain ANSI escape bytes"
+        );
+    }
+
+    #[test]
+    fn test_cpm_summary_no_arrow_for_independent_parallel_tasks() {
+        let cards = vec![
+            make_test_card(
+                "tk-001",
+                "Parallel A",
+                "2026-10-01",
+                Some("2026-10-03"),
+                vec![],
+            ),
+            make_test_card(
+                "tk-002",
+                "Parallel B",
+                "2026-10-01",
+                Some("2026-10-03"),
+                vec![],
+            ),
+        ];
+        let analysis = compute_cpm(&cards);
+        assert!(
+            !analysis.summary_short.contains("➔"),
+            "summary_short must not use ➔ for independent tasks: {}",
+            analysis.summary_short
+        );
+        assert!(
+            !analysis.summary_long.contains("➔"),
+            "summary_long must not use ➔ for independent tasks: {}",
+            analysis.summary_long
+        );
+        assert!(analysis.summary_short.contains("tk-001, tk-002"));
+        assert!(analysis.summary_long.contains("Sequence: tk-001, tk-002"));
+    }
+
+    #[test]
+    fn test_cpm_format_critical_path_mixed_chain_and_parallel() {
+        let cards = vec![
+            make_test_card(
+                "tk-001",
+                "Chain A",
+                "2026-10-01",
+                Some("2026-10-02"),
+                vec![],
+            ),
+            make_test_card(
+                "tk-002",
+                "Parallel Solo",
+                "2026-10-01",
+                Some("2026-10-04"),
+                vec![],
+            ),
+            make_test_card(
+                "tk-003",
+                "Chain B",
+                "2026-10-02",
+                Some("2026-10-04"),
+                vec!["tk-001"],
+            ),
+        ];
+        let analysis = compute_cpm(&cards);
+        let formatted = format_critical_path(&analysis.critical_path, &analysis.schedule);
+        let parts: Vec<&str> = formatted.split(", ").collect();
+        assert!(parts.contains(&"tk-001 ➔ tk-003"), "got: {formatted}");
+        assert!(
+            parts.contains(&"tk-002"),
+            "independent critical task tk-002 must appear as a separate entry, got: {formatted}"
+        );
+        assert_eq!(parts.len(), 2, "got: {formatted}");
+    }
+
+    #[test]
+    fn test_cpm_format_critical_path_preserves_branching_diamond_edges() {
+        let cards = vec![
+            make_test_card("tk-001", "Root", "2026-10-01", Some("2026-10-02"), vec![]),
+            make_test_card(
+                "tk-002",
+                "Branch A",
+                "2026-10-02",
+                Some("2026-10-04"),
+                vec!["tk-001"],
+            ),
+            make_test_card(
+                "tk-003",
+                "Branch B",
+                "2026-10-02",
+                Some("2026-10-04"),
+                vec!["tk-001"],
+            ),
+            make_test_card(
+                "tk-004",
+                "Join",
+                "2026-10-04",
+                Some("2026-10-05"),
+                vec!["tk-002", "tk-003"],
+            ),
+        ];
+        let analysis = compute_cpm(&cards);
+        let formatted = format_critical_path(&analysis.critical_path, &analysis.schedule);
+        assert_eq!(
+            formatted, "tk-001 ➔ tk-002 ➔ tk-004, tk-001 ➔ tk-003 ➔ tk-004",
+            "all critical branches must be preserved"
+        );
+    }
+
+    #[test]
+    fn test_stats_separates_active_and_completed_review_waits() {
+        let mut done_card = make_test_card("tk-001", "Done Task", "2026-10-01", None, vec![]);
+        done_card.meta.status = TaskStatus::Done;
+        let mut pending_card = make_test_card("tk-002", "Waiting Task", "2026-10-01", None, vec![]);
+        pending_card.meta.status = TaskStatus::PendingClose;
+
+        let make_ev = |ts: &str, action: &str, id: &str| TaskEvent {
+            timestamp: ts.to_string(),
+            id: id.to_string(),
+            action: action.to_string(),
+            actor: "agent".to_string(),
+            session_id: None,
+            from_status: None,
+            to_status: action.to_string(),
+            eval_passed: None,
+            title: id.to_string(),
+        };
+
+        let events = vec![
+            // tk-001 waited 60s in pending-close before being completed
+            make_ev("2026-10-01T10:00:00Z", "created", "tk-001"),
+            make_ev("2026-10-01T10:05:00Z", "pending-close", "tk-001"),
+            make_ev("2026-10-01T10:06:00Z", "completed", "tk-001"),
+            // tk-002 entered pending-close 2 hours before `now` and is still waiting
+            make_ev("2026-10-01T10:00:00Z", "created", "tk-002"),
+            make_ev("2026-10-01T11:00:00Z", "pending-close", "tk-002"),
+        ];
+
+        let now = DateTime::parse_from_rfc3339("2026-10-01T13:00:00Z").unwrap();
+        let report = compute_stats_from_data(&[done_card, pending_card], &events, "ken", now);
+
+        assert_eq!(report.completed_review_wait_count, 1);
+        assert_eq!(report.completed_review_wait_mean_secs, Some(60));
+        assert_eq!(report.active_review_wait_count, 1);
+        assert_eq!(report.active_review_wait_mean_secs, Some(7200));
     }
 }
