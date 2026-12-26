@@ -1690,8 +1690,18 @@ views:
         }
         let found = self.find_task(query)?;
         let _lock = Self::lock_card(Path::new(&found.path))?;
+        let original_raw = fs::read_to_string(&found.path)
+            .with_context(|| format!("Failed to read task file {:?}", found.path))?;
         let mut card = Self::read_card(Path::new(&found.path))?;
         card.scope = found.scope;
+
+        if matches!(card.meta.status, TaskStatus::Done | TaskStatus::Archived) {
+            bail!(
+                "{} is `{}`; DoD items can only be toggled on open tasks",
+                card.meta.id,
+                card.meta.status.as_str()
+            );
+        }
 
         const HEADER: &str = "## Definition of Done (DoD)";
         let Some(dod_idx) = card.body.find(HEADER) else {
@@ -1737,6 +1747,31 @@ views:
             );
         }
 
+        // Keep frontmatter `dod` checklist state in sync with the body for review summaries/JSON.
+        if let Some(meta_item) = card.meta.dod.get_mut(index_1based - 1) {
+            let plain = meta_item
+                .trim_start()
+                .strip_prefix("[x] ")
+                .or_else(|| meta_item.trim_start().strip_prefix("[X] "))
+                .or_else(|| meta_item.trim_start().strip_prefix("[ ] "))
+                .or_else(|| meta_item.trim_start().strip_prefix("✓ "))
+                .unwrap_or(meta_item.trim_start())
+                .to_string();
+            *meta_item = if checked {
+                format!("[x] {plain}")
+            } else {
+                plain
+            };
+        }
+
+        let from_status = card.meta.status.as_str().to_string();
+        let mut invalidated_review = false;
+        if card.meta.status == TaskStatus::PendingClose {
+            card.meta.status = TaskStatus::InProgress;
+            card.meta.receipt = None;
+            invalidated_review = true;
+        }
+
         let new_section = updated_lines.join("\n");
         card.body = format!(
             "{}{}{}",
@@ -1747,28 +1782,39 @@ views:
         let actor = sanitize_text(actor.trim().trim_start_matches('@'));
         let now_ts = Local::now().format("%Y-%m-%d %H:%M").to_string();
         let verb = if checked { "checked" } else { "unchecked" };
+        let review_note = if invalidated_review {
+            " (status -> in-progress; review invalidated by DoD change)"
+        } else {
+            ""
+        };
         card.body = format!(
-            "{}\n- `{}`: DoD #{} {} by `{}`",
+            "{}\n- `{}`: DoD #{} {} by `{}`{}",
             card.body.trim_end(),
             now_ts,
             index_1based,
             verb,
-            actor
+            actor,
+            review_note
         );
         card.meta.updated = Local::now().format("%Y-%m-%d").to_string();
-        self.write_card(&card)?;
 
-        let status = card.meta.status.as_str().to_string();
-        self.log_event(
+        let target_store = self.owning_peer(&card).unwrap_or(self);
+        target_store.write_card(&card)?;
+
+        let to_status = card.meta.status.as_str().to_string();
+        if let Err(err) = target_store.log_event(
             &card.meta.id,
             if checked { "dod-check" } else { "dod-uncheck" },
             &actor,
             None,
-            Some(&status),
-            &status,
+            Some(&from_status),
+            &to_status,
             None,
             &card.meta.title,
-        )?;
+        ) {
+            let _ = rewrite_file_atomically(Path::new(&card.path), &original_raw);
+            return Err(err);
+        }
         Ok(card)
     }
 

@@ -462,11 +462,12 @@ fn handle_tool_call(store: &TaskStore, name: &str, args: &Value) -> Result<Strin
         }
         "task_dod_check" => {
             let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            let index = args
+            let raw_index = args
                 .get("index")
                 .and_then(|v| v.as_u64())
-                .ok_or_else(|| anyhow::anyhow!("index must be a positive integer"))?
-                as usize;
+                .ok_or_else(|| anyhow::anyhow!("index must be a positive integer"))?;
+            let index = usize::try_from(raw_index)
+                .map_err(|_| anyhow::anyhow!("index {} out of range", raw_index))?;
             let checked = args
                 .get("checked")
                 .and_then(|v| v.as_bool())
@@ -755,6 +756,8 @@ mod tests {
         let body = val["card"]["body"].as_str().unwrap();
         assert!(body.contains("- [ ] First item"), "body: {body}");
         assert!(body.contains("- [x] Second item"), "body: {body}");
+        assert_eq!(val["card"]["dod"][0], "First item");
+        assert_eq!(val["card"]["dod"][1], "[x] Second item");
 
         let unchecked = handle_tool_call(
             &store,
@@ -770,7 +773,9 @@ mod tests {
                 .unwrap()
                 .contains("- [ ] Second item")
         );
+        assert_eq!(val2["card"]["dod"][1], "Second item");
 
+        // Out-of-range indices rejected before closing.
         assert!(
             handle_tool_call(
                 &store,
@@ -786,6 +791,46 @@ mod tests {
                 &json!({"id": "tk-001", "index": 3})
             )
             .is_err()
+        );
+
+        // Toggling a DoD item on a pending-close task invalidates the review and returns to in-progress.
+        store.claim_task("tk-001", "claude", None, false).unwrap();
+        store
+            .submit_for_review("tk-001", "claude", Some("done"), None)
+            .unwrap();
+        let after_rev_toggle = handle_tool_call(
+            &store,
+            "task_dod_check",
+            &json!({"id": "tk-001", "index": 1, "actor": "claude"}),
+        )
+        .unwrap();
+        let val3: Value = serde_json::from_str(&after_rev_toggle).unwrap();
+        assert_eq!(val3["card"]["status"], "in-progress");
+        assert!(val3["card"].get("receipt").is_none());
+
+        // Completed tasks reject DoD toggles.
+        store
+            .submit_for_review("tk-001", "claude", Some("re-submitted"), None)
+            .unwrap();
+        let pending_card = store.find_task("tk-001").unwrap();
+        store
+            .complete_task_confirmed(
+                "tk-001",
+                "ken",
+                None,
+                crate::store::Approval::Interactive,
+                pending_card.meta.receipt.as_ref(),
+                false,
+            )
+            .unwrap();
+        assert!(
+            handle_tool_call(
+                &store,
+                "task_dod_check",
+                &json!({"id": "tk-001", "index": 1, "checked": false, "actor": "claude"}),
+            )
+            .is_err(),
+            "done tasks must reject DoD toggles"
         );
         let _ = fs::remove_dir_all(&tmp);
     }

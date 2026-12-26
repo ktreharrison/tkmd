@@ -1135,39 +1135,72 @@ pub fn format_critical_path(critical_path: &[String], schedule: &[CpmTaskSchedul
         s_list.sort_by_key(|id| order.get(id).copied().unwrap_or(usize::MAX));
     }
 
-    let mut visited: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut chains: Vec<String> = Vec::new();
+    let mut reached: std::collections::HashSet<&str> = std::collections::HashSet::new();
 
-    // Start chains from roots (zero critical predecessors) first, then any remaining cyclic nodes.
-    let mut starts: Vec<&str> = critical_path
-        .iter()
-        .map(|s| s.as_str())
-        .filter(|id| *in_deg.get(id).unwrap_or(&0) == 0)
-        .collect();
-    for id in critical_path {
-        let s = id.as_str();
-        if !starts.contains(&s) {
-            starts.push(s);
+    fn dfs_paths<'a>(
+        node: &'a str,
+        succs: &HashMap<&'a str, Vec<&'a str>>,
+        path: &mut Vec<&'a str>,
+        in_stack: &mut std::collections::HashSet<&'a str>,
+        reached: &mut std::collections::HashSet<&'a str>,
+        chains: &mut Vec<String>,
+    ) {
+        reached.insert(node);
+        let nexts: Vec<&'a str> = succs
+            .get(node)
+            .map(|list| {
+                list.iter()
+                    .copied()
+                    .filter(|n| !in_stack.contains(n))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if nexts.is_empty() {
+            chains.push(path.join(" ➔ "));
+            return;
+        }
+        for next in nexts {
+            path.push(next);
+            in_stack.insert(next);
+            dfs_paths(next, succs, path, in_stack, reached, chains);
+            in_stack.remove(next);
+            path.pop();
         }
     }
 
-    for start in starts {
-        if visited.contains(start) {
-            continue;
+    // Enumerate every maximal directed path starting from roots (zero critical predecessors).
+    for id in critical_path {
+        let start = id.as_str();
+        if *in_deg.get(start).unwrap_or(&0) == 0 {
+            let mut path = vec![start];
+            let mut in_stack = std::collections::HashSet::from([start]);
+            dfs_paths(
+                start,
+                &succs,
+                &mut path,
+                &mut in_stack,
+                &mut reached,
+                &mut chains,
+            );
         }
-        let mut chain = vec![start];
-        visited.insert(start);
-        let mut curr = start;
-        while let Some(s_list) = succs.get(curr) {
-            if let Some(&next) = s_list.iter().find(|n| !visited.contains(**n)) {
-                chain.push(next);
-                visited.insert(next);
-                curr = next;
-            } else {
-                break;
-            }
+    }
+
+    // Cover any remaining cyclic components with no zero-in-degree root.
+    for id in critical_path {
+        let start = id.as_str();
+        if !reached.contains(start) {
+            let mut path = vec![start];
+            let mut in_stack = std::collections::HashSet::from([start]);
+            dfs_paths(
+                start,
+                &succs,
+                &mut path,
+                &mut in_stack,
+                &mut reached,
+                &mut chains,
+            );
         }
-        chains.push(chain.join(" ➔ "));
     }
 
     chains.join(", ")
@@ -1435,10 +1468,8 @@ pub fn colorize_json(s: &str) -> String {
 }
 
 pub fn print_json_value<T: serde::Serialize>(val: &T, force_color: bool) -> anyhow::Result<()> {
-    use std::io::IsTerminal;
     let json_str = serde_json::to_string_pretty(val)?;
-    let should_color =
-        (std::io::stdout().is_terminal() || force_color) && std::env::var("NO_COLOR").is_err();
+    let should_color = force_color && std::env::var("NO_COLOR").is_err();
     if should_color {
         crate::ansi::set_enabled(true);
         println!("{}", colorize_json(&json_str));
@@ -2325,9 +2356,47 @@ mod tests {
         ];
         let analysis = compute_cpm(&cards);
         let formatted = format_critical_path(&analysis.critical_path, &analysis.schedule);
-        assert!(formatted.contains("tk-001 ➔ tk-003"), "got: {formatted}");
-        assert!(!formatted.contains("tk-001 ➔ tk-002"), "got: {formatted}");
-        assert!(!formatted.contains("tk-002 ➔ tk-003"), "got: {formatted}");
+        let parts: Vec<&str> = formatted.split(", ").collect();
+        assert!(parts.contains(&"tk-001 ➔ tk-003"), "got: {formatted}");
+        assert!(
+            parts.contains(&"tk-002"),
+            "independent critical task tk-002 must appear as a separate entry, got: {formatted}"
+        );
+        assert_eq!(parts.len(), 2, "got: {formatted}");
+    }
+
+    #[test]
+    fn test_cpm_format_critical_path_preserves_branching_diamond_edges() {
+        let cards = vec![
+            make_test_card("tk-001", "Root", "2026-10-01", Some("2026-10-02"), vec![]),
+            make_test_card(
+                "tk-002",
+                "Branch A",
+                "2026-10-02",
+                Some("2026-10-04"),
+                vec!["tk-001"],
+            ),
+            make_test_card(
+                "tk-003",
+                "Branch B",
+                "2026-10-02",
+                Some("2026-10-04"),
+                vec!["tk-001"],
+            ),
+            make_test_card(
+                "tk-004",
+                "Join",
+                "2026-10-04",
+                Some("2026-10-05"),
+                vec!["tk-002", "tk-003"],
+            ),
+        ];
+        let analysis = compute_cpm(&cards);
+        let formatted = format_critical_path(&analysis.critical_path, &analysis.schedule);
+        assert_eq!(
+            formatted, "tk-001 ➔ tk-002 ➔ tk-004, tk-001 ➔ tk-003 ➔ tk-004",
+            "all critical branches must be preserved"
+        );
     }
 
     #[test]
