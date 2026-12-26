@@ -46,6 +46,16 @@ pub struct CpmAnalysis {
     pub summary_short: String,
     pub summary_long: String,
     pub schedule: Vec<CpmTaskSchedule>,
+    /// Same signal `tk dep --dsm` already renders as "Circular Deadlocks Detected": a task
+    /// depends on one that would sort into a later DSM column. A CPM schedule is undefined on
+    /// such a graph (issues #15, #17), so every numeric/rendered view carries this too, not
+    /// only `--dsm`.
+    #[serde(default)]
+    pub has_cycle: bool,
+    /// Human-readable `"<dependent> depends on later <blocker>"` for each edge `has_cycle`
+    /// flagged. Empty when `has_cycle` is false.
+    #[serde(default)]
+    pub cycle_edges: Vec<String>,
 }
 
 const RESET: Ansi = Ansi("\x1b[0m");
@@ -131,7 +141,10 @@ pub fn format_duration_concise(secs: u64) -> String {
     }
 }
 
+/// Same render-time backstop as `lib.rs`'s `truncate_str` (issue #20 / sourcery-finding-11):
+/// every title/actor this module prints (history, Gantt, AON, DSM) passes through here.
 fn truncate_vis(s: &str, max_chars: usize) -> String {
+    let s = &crate::store::sanitize_text(s);
     if max_chars == 0 {
         return String::new();
     }
@@ -744,35 +757,80 @@ pub fn compute_cpm(all_cards: &[TaskCard]) -> CpmAnalysis {
             }
         }
     }
+    // `card_map`/`in_degree` are HashMaps, so without this, which of several tied, mutually
+    // independent tasks gets enqueued (and so ordered) first would vary run to run with nothing
+    // in the store changed (issue #19). Sorting every adjacency list by task ID makes each tie
+    // break the same way every time.
+    for v in succs.values_mut() {
+        v.sort();
+    }
 
     let mut in_degree: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for id in &node_ids {
         in_degree.insert(id.clone(), preds.get(id).map_or(0, |p| p.len()));
     }
-    let mut queue: std::collections::VecDeque<String> = in_degree
+    // A `BTreeSet`, not a FIFO queue: a node that only becomes ready after an earlier pop (its
+    // last blocker just finished) must still slot in by task ID among whatever is already
+    // waiting, not just get appended after it — a plain FIFO only sorts ties *within* one
+    // node's own successor batch, not across batches from different parents (issue #19).
+    let mut queue: std::collections::BTreeSet<String> = in_degree
         .iter()
         .filter(|(_, deg)| **deg == 0)
         .map(|(id, _)| id.clone())
         .collect();
 
     let mut topo_order = Vec::new();
-    while let Some(u) = queue.pop_front() {
+    while let Some(u) = queue.pop_first() {
         topo_order.push(u.clone());
         if let Some(downstream) = succs.get(&u) {
             for v in downstream {
                 if let Some(deg) = in_degree.get_mut(v) {
                     *deg -= 1;
                     if *deg == 0 {
-                        queue.push_back(v.clone());
+                        queue.insert(v.clone());
                     }
                 }
             }
         }
     }
 
-    if topo_order.len() < node_ids.len() {
+    // Kahn's algorithm's own termination signal: a node whose in-degree never reaches 0 is
+    // part of a cycle, or depends on one — the same set `--dsm`'s row/column scan exists to
+    // find, computed here as a side effect of the sort above instead of a second O(n²) pass
+    // over every task pair (issues #15, #17; sourcery findings on correctness and complexity).
+    // Unlike a same-id-sorted-column heuristic, this only fires on an *actual* cycle: a task
+    // legitimately depending on a later-created task, with no path back, is never flagged.
+    let resolved: std::collections::HashSet<String> = topo_order.iter().cloned().collect();
+    let has_cycle = topo_order.len() < node_ids.len();
+    let cycle_edges: Vec<String> = if has_cycle {
+        let mut unresolved: Vec<&String> = node_ids
+            .iter()
+            .filter(|id| !resolved.contains(*id))
+            .collect();
+        unresolved.sort();
+        let mut edges = Vec::new();
+        for id in &unresolved {
+            if let Some(c) = card_map.get(*id) {
+                let mut blockers: Vec<&String> = c
+                    .meta
+                    .blocked_by
+                    .iter()
+                    .filter(|b| !resolved.contains(*b))
+                    .collect();
+                blockers.sort();
+                for b in blockers {
+                    edges.push(format!("{} depends on {} (in an unresolved cycle)", id, b));
+                }
+            }
+        }
+        edges
+    } else {
+        Vec::new()
+    };
+
+    if has_cycle {
         for id in &node_ids {
-            if !topo_order.contains(id) {
+            if !resolved.contains(id) {
                 topo_order.push(id.clone());
             }
         }
@@ -877,6 +935,8 @@ pub fn compute_cpm(all_cards: &[TaskCard]) -> CpmAnalysis {
         summary_short,
         summary_long,
         schedule,
+        has_cycle,
+        cycle_edges,
     }
 }
 
@@ -1815,6 +1875,96 @@ mod tests {
         assert!(json_str.contains("\"late_start\":345600"));
         assert!(json_str.contains("\"late_finish\":432000"));
         assert!(json_str.contains("\"buffer_seconds\":345600"));
+    }
+
+    /// Issue #19: several mutually independent, equal-duration tasks (no dependency edge
+    /// between any of them) must come back in the same `critical_path` order every time, not
+    /// one seeded by a fresh `HashMap`'s randomized iteration order on each call.
+    #[test]
+    fn test_compute_cpm_critical_path_order_is_deterministic_for_tied_independent_tasks() {
+        let cards = vec![
+            make_timed_card("tk-010", "J", "1h", vec![]),
+            make_timed_card("tk-006", "F", "1h", vec![]),
+            make_timed_card("tk-009", "I", "1h", vec![]),
+            make_timed_card("tk-007", "G", "1h", vec![]),
+            make_timed_card("tk-005", "E", "1h", vec![]),
+            make_timed_card("tk-008", "H", "1h", vec![]),
+        ];
+        // Sourcery finding: comparing `first` against a sorted clone of itself passes
+        // vacuously if `compute_cpm` ever returned an empty `critical_path` (both sides would
+        // be `[]`). Assert the real expected IDs directly so a regression that empties the
+        // path can't pass silently.
+        let expected = vec!["tk-005", "tk-006", "tk-007", "tk-008", "tk-009", "tk-010"];
+        let first = compute_cpm(&cards).critical_path;
+        assert_eq!(
+            first, expected,
+            "tied, independent tasks should order by task id"
+        );
+        for _ in 0..20 {
+            let again = compute_cpm(&cards).critical_path;
+            assert_eq!(
+                first, again,
+                "critical_path order changed across repeated calls on unchanged data"
+            );
+        }
+    }
+
+    /// Sourcery finding: the old id-ordering heuristic treated *any* lower-id task depending on
+    /// a higher-id one as a cycle. A task legitimately added to depend on a task created after
+    /// it, with no path back, is a normal acyclic schedule and must never be flagged.
+    #[test]
+    fn test_compute_cpm_does_not_flag_a_later_task_dependency_as_a_cycle() {
+        let cards = vec![
+            make_timed_card("tk-001", "Set up CI", "30m", vec!["tk-005"]),
+            make_timed_card("tk-005", "Design the CI config", "1h", vec![]),
+        ];
+        let analysis = compute_cpm(&cards);
+        assert!(
+            !analysis.has_cycle,
+            "tk-001 depending on later-created tk-005, with no edge back, is not a cycle: {:?}",
+            analysis.cycle_edges
+        );
+        assert!(analysis.cycle_edges.is_empty());
+    }
+
+    /// Issues #15/#17: `--dsm` already flags a task depending on a later-id task as a likely
+    /// cycle; `compute_cpm` (and so every view built on it — `--cpm`/`--json`/`--gantt`/`--aon`/
+    /// `summary`/`task_cpm`) must carry that same signal instead of emitting a confident
+    /// schedule with no hint anything is wrong.
+    #[test]
+    fn test_compute_cpm_flags_the_same_cycle_dsm_detects() {
+        // tk-002 -> tk-004 -> tk-003 -> tk-002 (the issue's own repro shape): a hand-edited
+        // `blocked_by` cycle that `tk dep --needs` would never let a user create normally.
+        let cyclic = vec![
+            make_timed_card("tk-001", "A", "30m", vec![]),
+            make_timed_card("tk-002", "B", "1h", vec!["tk-001", "tk-004"]),
+            make_timed_card("tk-003", "C", "45m", vec!["tk-002"]),
+            make_timed_card("tk-004", "D", "20m", vec!["tk-003"]),
+        ];
+        let analysis = compute_cpm(&cyclic);
+        assert!(
+            analysis.has_cycle,
+            "a task depending on a later-created task must be flagged, as --dsm already flags it"
+        );
+        assert!(
+            analysis
+                .cycle_edges
+                .iter()
+                .any(|e| e.contains("tk-002") && e.contains("tk-004")),
+            "cycle_edges should name the offending edge: {:?}",
+            analysis.cycle_edges
+        );
+
+        // A normal, acyclic chain must not be flagged — this is the common case and must stay
+        // clean, not just the cyclic case catching something.
+        let acyclic = vec![
+            make_timed_card("tk-010", "A", "30m", vec![]),
+            make_timed_card("tk-011", "B", "1h", vec!["tk-010"]),
+            make_timed_card("tk-012", "C", "45m", vec!["tk-011"]),
+        ];
+        let clean = compute_cpm(&acyclic);
+        assert!(!clean.has_cycle);
+        assert!(clean.cycle_edges.is_empty());
     }
 
     #[test]
