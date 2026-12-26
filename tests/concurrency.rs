@@ -714,7 +714,7 @@ fn high_concurrency_adds_stay_unique_and_leave_no_stale_lock_file() {
     // `Drop` unlinks the file).
     let leftover_locks: Vec<_> = std::fs::read_dir(sb.vault())
         .unwrap()
-        .filter_map(|e| e.ok())
+        .map(|e| e.expect("failed to read a vault directory entry while scanning for stale locks"))
         .map(|e| e.file_name().to_string_lossy().to_string())
         .filter(|name| name.ends_with(".lock"))
         .collect();
@@ -728,10 +728,14 @@ fn high_concurrency_adds_stay_unique_and_leave_no_stale_lock_file() {
 
 /// New angle: a sustained run of separate bursts rather than one batch. Five successive waves
 /// of 20 concurrent adds (100 total, spread over time instead of one spawn-everything-at-once
-/// call) probe whether each wave's lock handoff and id allocation stay correct *across* waves,
-/// not just within one. A single one-shot batch cannot show a cross-wave defect (e.g. a wave
-/// that starts before the previous wave's lock file is fully gone, or an id counter that skips
-/// or reuses a number once the `tasks/` directory already holds cards from earlier waves).
+/// call) probe whether the lock lifecycle (create, lock, unlink-on-drop) and id allocation stay
+/// correct over *repeated* cold-start/full-drain cycles against a directory that already holds
+/// cards from earlier waves, not just within one contention episode. `Sandbox::race` waits for
+/// every child before returning, so waves never literally overlap in time -- this is about
+/// repetition over time, not concurrent waves; a single one-shot batch of the same total size
+/// can't show a defect that only appears once `next_id()` has to scan a directory other waves
+/// already populated (e.g. an id counter that skips or reuses a number once `tasks/` already
+/// holds cards from earlier waves).
 #[test]
 fn sustained_add_bursts_never_skip_or_reuse_ids() {
     let sb = Sandbox::new("sustained");
@@ -791,7 +795,7 @@ fn sustained_add_bursts_never_skip_or_reuse_ids() {
     // across five separate waves instead of a single batch.
     let leftover_locks: Vec<_> = std::fs::read_dir(sb.vault())
         .unwrap()
-        .filter_map(|e| e.ok())
+        .map(|e| e.expect("failed to read a vault directory entry while scanning for stale locks"))
         .map(|e| e.file_name().to_string_lossy().to_string())
         .filter(|name| name.ends_with(".lock"))
         .collect();
