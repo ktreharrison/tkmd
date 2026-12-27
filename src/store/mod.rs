@@ -137,6 +137,25 @@ fn rewrite_file_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
     renamed
 }
 
+/// Any config file name tkmd recognizes (current or legacy), found directly in `root` --
+/// never a parent directory. Used by `init_workspace` to detect a config that already
+/// governs this exact directory before writing a fresh default one over it (issue #13).
+/// Unlike [`config::detect_local_store`], this never walks upward: a parent project's config
+/// is not this project's config, and must not block or be confused with it.
+fn existing_local_config(root: &Path) -> Option<PathBuf> {
+    [
+        ".tkmd.toml",
+        "tkmd.toml",
+        ".tkmd/config.toml",
+        ".taskmd.toml",
+        "taskmd.toml",
+        ".taskmd/config.toml",
+    ]
+    .into_iter()
+    .map(|name| root.join(name))
+    .find(|p| p.is_file())
+}
+
 /// Read and parse a config file. An empty file is one another process is still creating
 /// (see [`publish_new_file`]), so wait briefly for its contents before parsing.
 fn read_config_file(path: &Path) -> Result<AppConfig> {
@@ -382,6 +401,11 @@ impl TaskStore {
     }
 
     /// Initialize either an Obsidian Vault setup (recommended) or a Standalone CLI setup.
+    ///
+    /// Refuses to run when a config already governs the target, local or global, unless
+    /// `force` is set (issue #13): without this check, a fresh default config silently wins
+    /// over whatever `default_owner`/`hooks`/etc. was already configured there, local or
+    /// machine-wide.
     pub fn init_workspace(
         mode: &str,
         target_path: &str,
@@ -390,6 +414,7 @@ impl TaskStore {
         daily_dir: &str,
         editor: Option<String>,
         is_local: bool,
+        force: bool,
     ) -> Result<(AppConfig, PathBuf)> {
         let expanded = if let Some(stripped) = target_path.strip_prefix("~/") {
             let home = home_dir();
@@ -398,6 +423,28 @@ impl TaskStore {
             target_path.to_string()
         };
         let root = PathBuf::from(&expanded);
+
+        if !force {
+            let existing = if is_local {
+                existing_local_config(&root)
+            } else {
+                let global = Self::config_file_path();
+                global.is_file().then_some(global)
+            };
+            if let Some(existing_path) = existing {
+                bail!(
+                    "{:?} already configures {}; refusing to overwrite it with a fresh default \
+                     config. Back it up and remove it, or re-run with --force to overwrite it.",
+                    existing_path,
+                    if is_local {
+                        "this project"
+                    } else {
+                        "every project on this machine"
+                    }
+                );
+            }
+        }
+
         let tasks_dir = "tasks".to_string();
         fs::create_dir_all(root.join(&tasks_dir))?;
 

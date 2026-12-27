@@ -3089,6 +3089,7 @@ fn test_init_obsidian_refuses_invalid_types_json() {
         "journals/daily",
         None,
         true,
+        false,
     );
     assert!(res.is_err(), "expected error on invalid types.json");
     assert_eq!(
@@ -3124,6 +3125,7 @@ fn test_init_obsidian_refuses_dangling_types_json_symlink() {
         "journals/daily",
         None,
         true,
+        false,
     );
     assert!(
         res.is_err(),
@@ -3162,6 +3164,7 @@ fn test_init_obsidian_preserves_existing_types_json_keys() {
         "journals/daily",
         None,
         true,
+        false,
     )
     .unwrap();
 
@@ -3202,6 +3205,7 @@ fn test_init_obsidian_creates_types_json_when_missing() {
         "journals/daily",
         None,
         true,
+        false,
     )
     .unwrap();
 
@@ -3211,5 +3215,122 @@ fn test_init_obsidian_creates_types_json_when_missing() {
     assert_eq!(merged["types"]["status"], "text");
     assert_eq!(merged["types"]["due"], "date");
 
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_init_local_refuses_existing_legacy_config_without_force() {
+    let tmp = std::env::temp_dir().join(format!(
+        "tkmd-test-init-refuse-overwrite-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    // The repo's documented legacy name (issue #13, Repro A): a project already governed by
+    // `.taskmd.toml` must not get a silently diverging `.tkmd.toml` written over it.
+    let legacy_path = tmp.join(".taskmd.toml");
+    fs::write(&legacy_path, "default_owner = \"ken\"\n").unwrap();
+
+    let res = TaskStore::init_workspace(
+        "cli",
+        tmp.to_str().unwrap(),
+        "someone-else",
+        "bases/tasks.base",
+        "journals/daily",
+        None,
+        true,
+        false,
+    );
+    assert!(
+        res.is_err(),
+        "expected init to refuse when a legacy config already governs this project"
+    );
+    assert_eq!(
+        fs::read_to_string(&legacy_path).unwrap(),
+        "default_owner = \"ken\"\n",
+        "existing legacy config must not be touched"
+    );
+    assert!(
+        !tmp.join(".tkmd.toml").exists(),
+        "no new config should be created when the overwrite is refused"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_init_local_force_overwrites_existing_config() {
+    let tmp = std::env::temp_dir().join(format!(
+        "tkmd-test-init-force-overwrite-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let cfg_path = tmp.join(".tkmd.toml");
+    fs::write(&cfg_path, "default_owner = \"old-owner\"\n").unwrap();
+
+    TaskStore::init_workspace(
+        "cli",
+        tmp.to_str().unwrap(),
+        "new-owner",
+        "bases/tasks.base",
+        "journals/daily",
+        None,
+        true,
+        true,
+    )
+    .unwrap();
+
+    let written = fs::read_to_string(&cfg_path).unwrap();
+    assert!(
+        written.contains("new-owner"),
+        "--force must still overwrite the existing config"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_existing_local_config_detects_every_recognized_name() {
+    for name in [
+        ".tkmd.toml",
+        "tkmd.toml",
+        ".tkmd/config.toml",
+        ".taskmd.toml",
+        "taskmd.toml",
+        ".taskmd/config.toml",
+    ] {
+        let tmp = std::env::temp_dir().join(format!(
+            "tkmd-test-existing-local-config-{}-{}",
+            name.replace('/', "_"),
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let target = tmp.join(name);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&target, "").unwrap();
+
+        assert_eq!(
+            existing_local_config(&tmp),
+            Some(target),
+            "failed to detect {name}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    let tmp = std::env::temp_dir().join(format!(
+        "tkmd-test-existing-local-config-none-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    assert_eq!(
+        existing_local_config(&tmp),
+        None,
+        "fresh directory must report no config"
+    );
     let _ = fs::remove_dir_all(&tmp);
 }
