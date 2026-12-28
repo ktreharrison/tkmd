@@ -1761,8 +1761,11 @@ pub fn run() -> Result<()> {
                 TaskStore::sync_card_sessions(&mut card);
                 store.write_card(&card)?;
                 println!(
-                    "{GREEN}✓ Recorded session on {BOLD}{}{RESET}: `@{}` -> `{}` (synced to YAML + `## Agent Sessions` in Markdown)",
-                    card.meta.id, target_agent, new_sid
+                    "{GREEN}✓ Recorded session on {BOLD}{}{RESET} ({}): `@{}` -> `{}` (synced to YAML + `## Agent Sessions` in Markdown)",
+                    card.meta.id,
+                    crate::store::sanitize_text(&card.meta.title),
+                    target_agent,
+                    new_sid
                 );
                 if !print && !continue_latest {
                     return Ok(());
@@ -1804,8 +1807,10 @@ pub fn run() -> Result<()> {
                 println!("{}", cmd_str);
             } else {
                 println!(
-                    "{AQUA}↻ Launching agent session for {BOLD}{}{RESET}{AQUA} -> `{}`{RESET}",
-                    card.meta.id, cmd_str
+                    "{AQUA}↻ Launching agent session for {BOLD}{}{RESET} ({}){AQUA} -> `{}`{RESET}",
+                    card.meta.id,
+                    crate::store::sanitize_text(&card.meta.title),
+                    cmd_str
                 );
                 let parts = shell_split(&cmd_str);
                 if let Some((bin, args)) = parts.split_first() {
@@ -1821,15 +1826,17 @@ pub fn run() -> Result<()> {
                 let report = store.dry_run_eval(id)?;
                 if report.ok() {
                     println!(
-                        "{GREEN}✅ Dry-run OK{RESET} for {BOLD}{}{RESET} (nothing was run)",
-                        report.card.meta.id
+                        "{GREEN}✅ Dry-run OK{RESET} for {BOLD}{}{RESET} ({}) (nothing was run)",
+                        report.card.meta.id,
+                        crate::store::sanitize_text(&report.card.meta.title)
                     );
                 } else {
                     any_problem = true;
                     println!(
-                        "{RED}❌ Dry-run found {} problem(s){RESET} for {BOLD}{}{RESET} (nothing was run)",
+                        "{RED}❌ Dry-run found {} problem(s){RESET} for {BOLD}{}{RESET} ({}) (nothing was run)",
                         report.problems.len(),
-                        report.card.meta.id
+                        report.card.meta.id,
+                        crate::store::sanitize_text(&report.card.meta.title)
                     );
                 }
                 for p in &report.problems {
@@ -1850,13 +1857,17 @@ pub fn run() -> Result<()> {
                 let (card, passed, output) = store.run_eval(id, &actor)?;
                 if passed {
                     println!(
-                        "{GREEN}✅ Eval PASSED{RESET} for {BOLD}{}{RESET}: {}",
-                        card.meta.id, output
+                        "{GREEN}✅ Eval PASSED{RESET} for {BOLD}{}{RESET} ({}): {}",
+                        card.meta.id,
+                        crate::store::sanitize_text(&card.meta.title),
+                        output
                     );
                 } else {
                     println!(
-                        "{RED}❌ Eval FAILED{RESET} for {BOLD}{}{RESET}: {}",
-                        card.meta.id, output
+                        "{RED}❌ Eval FAILED{RESET} for {BOLD}{}{RESET} ({}): {}",
+                        card.meta.id,
+                        crate::store::sanitize_text(&card.meta.title),
+                        output
                     );
                     any_failed = true;
                 }
@@ -1973,7 +1984,12 @@ pub fn run() -> Result<()> {
                     ),
                     Err(e) if cards.len() > 1 => {
                         failed += 1;
-                        eprintln!("{RED}✖ Skipped{RESET} {BOLD}{}{RESET}: {}", card.meta.id, e);
+                        eprintln!(
+                            "{RED}✖ Skipped{RESET} {BOLD}{}{RESET} ({}): {}",
+                            card.meta.id,
+                            crate::store::sanitize_text(&card.meta.title),
+                            e
+                        );
                     }
                     Err(e) => return Err(e),
                 }
@@ -2009,8 +2025,9 @@ pub fn run() -> Result<()> {
             let mark = if checked { "[x]" } else { "[ ]" };
             let verb = if checked { "Checked" } else { "Unchecked" };
             println!(
-                "{GREEN}✓ {verb}{RESET} {BOLD}{}{RESET} DoD #{index} {mark}",
-                card.meta.id
+                "{GREEN}✓ {verb}{RESET} {BOLD}{}{RESET} ({}) DoD #{index} {mark}",
+                card.meta.id,
+                crate::store::sanitize_text(&card.meta.title)
             );
         }
         Commands::Edit { id } => {
@@ -2776,7 +2793,11 @@ pub fn run() -> Result<()> {
             } else if let Some(dep_id) = id {
                 if needs.is_empty() {
                     let card = store.find_task(&dep_id)?;
-                    println!("\n{BOLD}Dependencies for {}:{RESET}", card.meta.id);
+                    println!(
+                        "\n{BOLD}Dependencies for {} ({}):{RESET}",
+                        card.meta.id,
+                        crate::store::sanitize_text(&card.meta.title)
+                    );
                     if card.meta.blocked_by.is_empty() {
                         println!("  {DIM}None (unblocked){RESET}");
                     } else {
@@ -2794,8 +2815,9 @@ pub fn run() -> Result<()> {
                 } else {
                     let updated = store.add_dependency(&dep_id, &needs)?;
                     println!(
-                        "{GREEN}✓ Updated dependencies:{RESET} {BOLD}{}{RESET} is now blocked by: {RED}{}{RESET} (status: {})",
+                        "{GREEN}✓ Updated dependencies:{RESET} {BOLD}{}{RESET} ({}) is now blocked by: {RED}{}{RESET} (status: {})",
                         updated.meta.id,
+                        crate::store::sanitize_text(&updated.meta.title),
                         updated.meta.blocked_by.join(", "),
                         color_status(&updated.meta.status).trim()
                     );
@@ -2822,8 +2844,9 @@ pub fn run() -> Result<()> {
                 for c in &cards {
                     store.revoke_eval_approval(&c.meta.id)?;
                     println!(
-                        "{ORANGE}⏸ Auto-accept off{RESET} {BOLD}{}{RESET}: manual sign-off",
-                        c.meta.id
+                        "{ORANGE}⏸ Auto-accept off{RESET} {BOLD}{}{RESET} ({}): manual sign-off",
+                        c.meta.id,
+                        crate::store::sanitize_text(&c.meta.title)
                     );
                 }
                 return Ok(());
@@ -2858,13 +2881,20 @@ pub fn run() -> Result<()> {
             for c in &cards {
                 let card = store.approve_eval(&c.meta.id, approval)?;
                 println!(
-                    "{GREEN}⚡ Auto-accept on{RESET} {BOLD}{}{RESET}: closes when `{}` passes",
+                    "{GREEN}⚡ Auto-accept on{RESET} {BOLD}{}{RESET} ({}): closes when `{}` passes",
                     card.meta.id,
+                    crate::store::sanitize_text(&card.meta.title),
                     card.meta.approved_eval.as_deref().unwrap_or("")
                 );
             }
         }
         Commands::Archive { ids } => {
+            let titles: std::collections::HashMap<String, String> = store
+                .list_all()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| (c.meta.id, crate::store::sanitize_text(&c.meta.title)))
+                .collect();
             let archived = store.archive_many(&ids)?;
             if archived.is_empty() {
                 println!("{DIM}No completed tasks found to archive.{RESET}");
@@ -2874,7 +2904,11 @@ pub fn run() -> Result<()> {
                     archived.len()
                 );
                 for tid in &archived {
-                    println!("  • {BOLD}{}{RESET}", tid);
+                    if let Some(title) = titles.get(tid) {
+                        println!("  • {BOLD}{}{RESET} ({})", tid, title);
+                    } else {
+                        println!("  • {BOLD}{}{RESET}", tid);
+                    }
                 }
                 println!(
                     "  {DIM}(Full lifecycle metrics preserved in .events.jsonl for `tk st` & DuckDB){RESET}"
@@ -2895,6 +2929,12 @@ pub fn run() -> Result<()> {
                     return Ok(());
                 }
             }
+            let titles: std::collections::HashMap<String, String> = store
+                .list_all()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| (c.meta.id, crate::store::sanitize_text(&c.meta.title)))
+                .collect();
             let pruned = store.prune_many(&ids)?;
             if pruned.is_empty() {
                 println!("{DIM}No completed or archived tasks found to prune.{RESET}");
@@ -2904,7 +2944,11 @@ pub fn run() -> Result<()> {
                     pruned.len()
                 );
                 for tid in &pruned {
-                    println!("  • {DIM}{}{RESET}", tid);
+                    if let Some(title) = titles.get(tid) {
+                        println!("  • {DIM}{}{RESET} ({})", tid, title);
+                    } else {
+                        println!("  • {DIM}{}{RESET}", tid);
+                    }
                 }
                 println!(
                     "  {GREEN}✅ Database .events.jsonl is 100% intact — all historical telemetry remains accessible!{RESET}"

@@ -35,6 +35,7 @@ All active tasks live as atomic Markdown cards in `tasks/tk-XXX-*.md` (and rende
 5. **Submit for Sign-Off (`status: pending-close`)**:
    - **CRITICAL RULE**: AI agents **MUST NOT** mark tasks as `done` (`tk d`). Agents **MUST** submit finished work to `pending-close` using `tk r` (`tk review`) once `tk eval` passes.
    - `tk d` and MCP `task_complete` from an agent route the task to `pending-close`; on a task already in `pending-close` they fail. Passing `--actor <owner>` does not change this: sign-off needs a person at a terminal.
+   - `tk d` prompts interactively for confirmation in a terminal and rejects non-TTY shells unless `[policy] allow_non_tty_yes = true` is configured with `-y` (for human non-TTY runners such as Raycast or Obsidian shell plugins, never when an AI agent session env var is set).
    - Do not claim a task another owner is working on. `tk c` refuses it; use `--force` only when the human asks you to take it over.
    - If your work differs from the spec, say so with a note instead of editing the card: `tk note <id> -a <agent-name> "built X instead of Y because ..."` (MCP `task_note`). Ken sees notes at sign-off.
    - Do not change a task's `eval` to make it pass. Changing `eval` invalidates the review, revokes any auto-accept, and the human sees the change.
