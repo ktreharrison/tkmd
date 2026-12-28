@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 fn default_mode() -> String {
@@ -247,6 +248,17 @@ pub struct Policy {
     /// `0` disables the warning. Default: 7.
     #[serde(default = "default_stale_eval_days")]
     pub stale_eval_days: u64,
+    /// Extra "this is an AI agent session" environment variable names, in addition to tkmd's
+    /// built-in list (`CLAUDE_SESSION_ID`, `KIRO_SESSION_ID`, ...). Lets a harness not on the
+    /// built-in list (issue #24) register itself without a tkmd release, so both the
+    /// `allow_non_tty_yes` sign-off gate and session-id auto-detection recognize it.
+    #[serde(default)]
+    pub agent_session_vars: Vec<String>,
+    /// Resume/continue CLI command templates for agent names outside the built-in set, keyed
+    /// by owner name. Fixes `tk u` guessing an unrunnable `<owner> -r <sid>` command for an
+    /// owner name that isn't also a CLI binary (issue #24).
+    #[serde(default)]
+    pub agent_commands: BTreeMap<String, crate::model::AgentCommand>,
 }
 
 impl Default for Policy {
@@ -257,6 +269,8 @@ impl Default for Policy {
             allow_non_tty_yes: false,
             assign_on_claim: false,
             stale_eval_days: default_stale_eval_days(),
+            agent_session_vars: Vec::new(),
+            agent_commands: BTreeMap::new(),
         }
     }
 }
@@ -324,5 +338,51 @@ impl Default for AppConfig {
                 hooks: Hooks::default(),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::AgentCommand;
+
+    /// `agent_commands` is a table-valued field, so it must stay the last field declared on
+    /// `Policy` (see the comment on `AppConfig::policy`/`hooks`) or `toml`'s serializer errors.
+    /// `load_global_store`/`load_local_store` swallow that error with `.unwrap_or_default()`,
+    /// which would otherwise fail silently as an empty config file instead of a build error.
+    #[test]
+    fn default_policy_round_trips_through_toml() {
+        let cfg = AppConfig::default();
+        let text = toml::to_string_pretty(&cfg).expect("default config must serialize to TOML");
+        assert!(!text.is_empty(), "serialized config must not be empty");
+        let parsed: AppConfig = toml::from_str(&text).expect("round-tripped config must parse");
+        assert!(parsed.policy.agent_session_vars.is_empty());
+        assert!(parsed.policy.agent_commands.is_empty());
+    }
+
+    #[test]
+    fn agent_session_vars_and_commands_round_trip_when_populated() {
+        let mut cfg = AppConfig::default();
+        cfg.policy.agent_session_vars = vec!["TKMD_TEST_SESSION_ID".to_string()];
+        cfg.policy.agent_commands.insert(
+            "testharness".to_string(),
+            AgentCommand {
+                continue_cmd: Some("testharness -c".to_string()),
+                resume_cmd: Some("testharness -r {sid}".to_string()),
+            },
+        );
+        let text = toml::to_string_pretty(&cfg).expect("populated config must serialize");
+        let parsed: AppConfig = toml::from_str(&text).expect("round-tripped config must parse");
+        assert_eq!(
+            parsed.policy.agent_session_vars,
+            vec!["TKMD_TEST_SESSION_ID".to_string()]
+        );
+        let cmd = parsed
+            .policy
+            .agent_commands
+            .get("testharness")
+            .expect("agent_commands entry survives round trip");
+        assert_eq!(cmd.continue_cmd.as_deref(), Some("testharness -c"));
+        assert_eq!(cmd.resume_cmd.as_deref(), Some("testharness -r {sid}"));
     }
 }

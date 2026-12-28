@@ -15,7 +15,7 @@ pub use lock::CardLock;
 
 use crate::model::{
     CardScope, TaskCard, TaskFrontmatter, TaskStatus, agent_continue_cmd, agent_resume_cmd,
-    is_human, set_human_owner,
+    is_human, register_agent_policy, set_human_owner,
 };
 use crate::todotxt::parse_todotxt;
 use anyhow::{Context, Result, bail};
@@ -217,6 +217,10 @@ impl TaskStore {
 
         let mut config = config;
         set_human_owner(&config.default_owner);
+        register_agent_policy(
+            &config.policy.agent_session_vars,
+            &config.policy.agent_commands,
+        );
         // Check for runtime environment variable override (TASKMD_DIR or TASKMD_PATH)
         if let Ok(env_path) = std::env::var("TASKMD_DIR").or_else(|_| std::env::var("TASKMD_PATH"))
         {
@@ -303,6 +307,10 @@ impl TaskStore {
         };
 
         set_human_owner(&config.default_owner);
+        register_agent_policy(
+            &config.policy.agent_session_vars,
+            &config.policy.agent_commands,
+        );
         let root_path = PathBuf::from(&config.vault_path);
         let tasks_path = if config.tasks_dir.is_empty() {
             root_path.clone()
@@ -923,6 +931,8 @@ views:
     }
 
     /// Auto-detect agent session ID from common environment variables if not explicitly passed.
+    /// Also checks any extra names registered via `[policy] agent_session_vars` (issue #24),
+    /// so a harness not on the built-in list doesn't need a tkmd release to be recognized.
     pub fn detect_env_session_id() -> Option<String> {
         for var in [
             "AGY_CONVERSATION_ID",
@@ -939,6 +949,14 @@ views:
             "SESSION_ID",
         ] {
             if let Ok(val) = std::env::var(var) {
+                let t = val.trim();
+                if !t.is_empty() {
+                    return Some(t.to_string());
+                }
+            }
+        }
+        for var in crate::model::extra_agent_session_vars() {
+            if let Ok(val) = std::env::var(&var) {
                 let t = val.trim();
                 if !t.is_empty() {
                     return Some(t.to_string());
