@@ -130,3 +130,13 @@ tk dep --aon       # Activity-on-Node diagram with schedule buffers
 - **Non-Interactive Shells**: When using `tk` inside automated scripts or subagents, avoid commands that invoke interactive `$EDITOR` or `fzf` without batch flags. Use `tk set` to update properties programmatically.
 - **Stop Hook Check**: Before terminating an agent turn, ensure you have no tasks lingering in `in-progress`. Either evaluate and submit with `tk r`, or hand the task back for a human to reset.
 - **Atomic Concurrency**: `tkmd` uses POSIX `flock` and atomic writes. Multiple agents may safely read and write simultaneously.
+
+---
+
+## 6. Code Invariants Over Comments
+
+Do not use prose comments to explain rules the compiler, linter, or test suite can enforce:
+- **Encode invariants in types and scoped APIs** (for example, newtypes for sanitized text, scoped lock helpers, or state enums carrying required fields) instead of warning comments at call sites.
+- **Enforce mechanical rules with Clippy** (`undocumented_unsafe_blocks` crate-wide, `print_stdout` in `src/store/` and `src/mcp.rs`).
+- **Put regression history in commit messages and test names**, not `/// RED (bot #N):` archaeology comments in source or test files.
+- **Reserve comments for what types, linters, and tests cannot express**: `// SAFETY:` invariants on FFI and genuinely external OS/platform quirks.

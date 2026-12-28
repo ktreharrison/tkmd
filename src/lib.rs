@@ -1,4 +1,5 @@
 #![allow(clippy::too_many_arguments, clippy::manual_clamp)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 mod analytics;
 mod ansi;

@@ -1,3 +1,5 @@
+#![deny(clippy::print_stdout)]
+
 pub mod config;
 pub mod doctor;
 pub mod eval;
