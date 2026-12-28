@@ -31,11 +31,12 @@ impl CardLock {
         use std::os::unix::io::AsRawFd;
         const LOCK_EX: i32 = 2;
         const LOCK_UN: i32 = 8;
+        const MAX_RETRIES: usize = 1024;
 
         // Hidden sibling (`.tk-001-x.lock`) so lock files stay out of Obsidian and `ls`.
         let lock_path = Self::lock_path_for(path);
 
-        for _ in 0..64 {
+        for attempt in 0..MAX_RETRIES {
             let file = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -61,6 +62,11 @@ impl CardLock {
 
             // SAFETY: `file` is a live, owned `File` whose descriptor stays open for this call.
             unsafe { flock(file.as_raw_fd(), LOCK_UN) };
+            if attempt >= 8 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            } else {
+                std::thread::yield_now();
+            }
         }
 
         bail!("Failed to stabilize exclusive lock on {:?}", lock_path)

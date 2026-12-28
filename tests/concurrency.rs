@@ -658,7 +658,7 @@ fn task_note_cli_accepts_flags_after_the_text() {
 // it just locked still matches the path on disk, because the previous holder unlinks the path
 // *before* releasing the flock, and any process can `open(..., O_CREAT)` a fresh inode at that
 // now-vacant path without waiting for anyone. A loser whose check fails goes around the loop
-// again (bounded at 64 attempts) rather than racing straight back in. At n=12-32 contenders this
+// again (bounded at 1024 attempts) rather than racing straight back in. At n=12-32 contenders this
 // retry loop is essentially never exercised more than once or twice per process; the two tests
 // below push the same lock path far harder than any existing test does, from two different
 // angles, and check the lock file's own on-disk state afterward, not just the resulting cards.
