@@ -230,13 +230,14 @@ pub struct ReviewReceipt {
 /// Verified CLI command to CONTINUE the most recent session for a given agent in the current workspace.
 pub fn agent_continue_cmd(agent: &str) -> Option<String> {
     let a = agent.trim().trim_start_matches('@').to_lowercase();
+    // An explicitly configured global `[policy] agent_commands.<name>` entry takes precedence
+    // over human-owner classification and built-in/generic guesses, while leaving unset fields
+    // free to fall back below.
+    if let Some(cmd) = configured_agent_command(&a).and_then(|c| c.continue_cmd) {
+        return Some(cmd);
+    }
     if is_human(&a) {
         return None;
-    }
-    // A name an operator registered via `[policy] agent_commands` is trusted over any guess
-    // below, even if it happens to collide with a built-in name.
-    if let Some(cmd) = configured_agent_command(&a) {
-        return cmd.continue_cmd;
     }
     match a.as_str() {
         "agy" | "antigravity" => Some("agy -c".to_string()),
@@ -266,11 +267,11 @@ pub fn agent_resume_cmd(agent: &str, sid: Option<&str>) -> Option<String> {
     if raw.contains(' ') {
         return Some(raw.to_string());
     }
+    if let Some(tpl) = configured_agent_command(&a).and_then(|c| c.resume_cmd) {
+        return Some(tpl.replace("{sid}", raw));
+    }
     if is_human(&a) {
         return None;
-    }
-    if let Some(cmd) = configured_agent_command(&a) {
-        return cmd.resume_cmd.map(|tpl| tpl.replace("{sid}", raw));
     }
     let cmd = match a.as_str() {
         "agy" | "antigravity" => format!("agy --conversation {}", raw),
@@ -462,6 +463,45 @@ mod tests {
         assert_eq!(
             agent_resume_cmd("some-other-unregistered-name", Some("abc123")),
             Some("some-other-unregistered-name -r abc123".to_string())
+        );
+    }
+
+    #[test]
+    fn partial_agent_command_falls_back_for_unset_operation() {
+        register_agent_policy(
+            &[],
+            &BTreeMap::from([
+                (
+                    "partial-resume-only".to_string(),
+                    AgentCommand {
+                        continue_cmd: None,
+                        resume_cmd: Some("custom-resume {sid}".to_string()),
+                    },
+                ),
+                (
+                    "partial-continue-only".to_string(),
+                    AgentCommand {
+                        continue_cmd: Some("custom-continue".to_string()),
+                        resume_cmd: None,
+                    },
+                ),
+            ]),
+        );
+        assert_eq!(
+            agent_resume_cmd("partial-resume-only", Some("s1")),
+            Some("custom-resume s1".to_string())
+        );
+        assert_eq!(
+            agent_continue_cmd("partial-resume-only"),
+            Some("partial-resume-only -c".to_string())
+        );
+        assert_eq!(
+            agent_continue_cmd("partial-continue-only"),
+            Some("custom-continue".to_string())
+        );
+        assert_eq!(
+            agent_resume_cmd("partial-continue-only", Some("s2")),
+            Some("partial-continue-only -r s2".to_string())
         );
     }
 }

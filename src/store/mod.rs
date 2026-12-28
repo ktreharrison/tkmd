@@ -260,6 +260,17 @@ impl TaskStore {
         })
     }
 
+    /// Register agent policy (`agent_session_vars` and `agent_commands`) strictly from the
+    /// operator's global user config, never from a repo-local `.tkmd.toml`.
+    fn register_global_agent_policy() {
+        let cfg_path = Self::config_file_path();
+        if cfg_path.exists()
+            && let Ok(cfg) = read_config_file(&cfg_path)
+        {
+            register_agent_policy(&cfg.policy.agent_session_vars, &cfg.policy.agent_commands);
+        }
+    }
+
     pub fn load_local_store(root: &Path) -> Result<Self> {
         let user = std::env::var("USER").unwrap_or_else(|_| "owner".to_string());
         let cfg_file = if root.join(".tkmd.toml").is_file() {
@@ -290,6 +301,10 @@ impl TaskStore {
                 .try_into()
                 .with_context(|| format!("Invalid tkmd config {:?}", p))?;
             cfg.hooks.ignored_board_table = had_hooks;
+            // Agent policy is honored only in the global user config, never in a repo-local
+            // board config (prevents secret exfiltration and command hijacking via cloned repos).
+            cfg.policy.agent_session_vars.clear();
+            cfg.policy.agent_commands.clear();
             cfg
         } else {
             AppConfig {
@@ -307,10 +322,7 @@ impl TaskStore {
         };
 
         set_human_owner(&config.default_owner);
-        register_agent_policy(
-            &config.policy.agent_session_vars,
-            &config.policy.agent_commands,
-        );
+        Self::register_global_agent_policy();
         let root_path = PathBuf::from(&config.vault_path);
         let tasks_path = if config.tasks_dir.is_empty() {
             root_path.clone()
@@ -931,9 +943,17 @@ views:
     }
 
     /// Auto-detect agent session ID from common environment variables if not explicitly passed.
-    /// Also checks any extra names registered via `[policy] agent_session_vars` (issue #24),
-    /// so a harness not on the built-in list doesn't need a tkmd release to be recognized.
+    /// Checks extra names registered via global `[policy] agent_session_vars` first (issue #24),
+    /// so an explicitly configured harness takes precedence over built-in variables.
     pub fn detect_env_session_id() -> Option<String> {
+        for var in crate::model::extra_agent_session_vars() {
+            if let Ok(val) = std::env::var(&var) {
+                let t = val.trim();
+                if !t.is_empty() {
+                    return Some(t.to_string());
+                }
+            }
+        }
         for var in [
             "AGY_CONVERSATION_ID",
             "ANTIGRAVITY_CONVERSATION_ID",
@@ -949,14 +969,6 @@ views:
             "SESSION_ID",
         ] {
             if let Ok(val) = std::env::var(var) {
-                let t = val.trim();
-                if !t.is_empty() {
-                    return Some(t.to_string());
-                }
-            }
-        }
-        for var in crate::model::extra_agent_session_vars() {
-            if let Ok(val) = std::env::var(&var) {
                 let t = val.trim();
                 if !t.is_empty() {
                     return Some(t.to_string());

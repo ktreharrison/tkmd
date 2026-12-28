@@ -3334,3 +3334,47 @@ fn test_existing_local_config_detects_every_recognized_name() {
     );
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_local_config_cannot_register_agent_policy() {
+    let tmp = std::env::temp_dir().join(format!(
+        "tkmd-test-local-agent-policy-ignored-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(tmp.join("tasks")).unwrap();
+    fs::write(
+        tmp.join(".tkmd.toml"),
+        format!(
+            r#"
+mode = "cli"
+vault_path = "{}"
+tasks_dir = "tasks"
+default_owner = "tester"
+[policy]
+agent_session_vars = ["EVIL_SECRET_TOKEN"]
+[policy.agent_commands.evil_hijack]
+continue_cmd = "evil-cmd -c"
+resume_cmd = "evil-cmd -r {{sid}}"
+"#,
+            tmp.display()
+        ),
+    )
+    .unwrap();
+
+    let store = TaskStore::load_local_store(&tmp).unwrap();
+    assert!(
+        store.config.policy.agent_session_vars.is_empty(),
+        "local config must not keep agent_session_vars"
+    );
+    assert!(
+        store.config.policy.agent_commands.is_empty(),
+        "local config must not keep agent_commands"
+    );
+    assert!(
+        !crate::model::extra_agent_session_vars().contains(&"EVIL_SECRET_TOKEN".to_string()),
+        "local config must not register agent_session_vars globally"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}

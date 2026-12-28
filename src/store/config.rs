@@ -249,14 +249,15 @@ pub struct Policy {
     #[serde(default = "default_stale_eval_days")]
     pub stale_eval_days: u64,
     /// Extra "this is an AI agent session" environment variable names, in addition to tkmd's
-    /// built-in list (`CLAUDE_SESSION_ID`, `KIRO_SESSION_ID`, ...). Lets a harness not on the
-    /// built-in list (issue #24) register itself without a tkmd release, so both the
-    /// `allow_non_tty_yes` sign-off gate and session-id auto-detection recognize it.
+    /// built-in list (`CLAUDE_SESSION_ID`, `KIRO_SESSION_ID`, ...). Honored only in the global
+    /// user config (`~/.config/tkmd/config.toml`), never in repo-local `.tkmd.toml`, matching
+    /// `[hooks]` so a cloned repo cannot persist secret env var values into task cards.
     #[serde(default)]
     pub agent_session_vars: Vec<String>,
     /// Resume/continue CLI command templates for agent names outside the built-in set, keyed
-    /// by owner name. Fixes `tk u` guessing an unrunnable `<owner> -r <sid>` command for an
-    /// owner name that isn't also a CLI binary (issue #24).
+    /// by owner name. Honored only in the global user config (`~/.config/tkmd/config.toml`),
+    /// never in repo-local `.tkmd.toml`, matching `[hooks]` so a cloned repo cannot hijack
+    /// `tk u` commands.
     #[serde(default)]
     pub agent_commands: BTreeMap<String, crate::model::AgentCommand>,
 }
