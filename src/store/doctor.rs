@@ -35,7 +35,9 @@ impl TaskStore {
             .create(true)
             .append(true)
             .open(events_file)?;
-        writeln!(f, "{}", serde_json::to_string(&event)?)?;
+        let mut line = serde_json::to_string(&event)?;
+        line.push('\n');
+        f.write_all(line.as_bytes())?;
         Ok(())
     }
 

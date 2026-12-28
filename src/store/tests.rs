@@ -1687,6 +1687,31 @@ fn test_add_note_on_peer_card_logs_in_peer_store() {
     let _ = fs::remove_dir_all(&ltmp);
 }
 
+#[test]
+fn test_add_note_rolls_back_card_when_event_log_fails() {
+    let (store, tmp) = hardening_store("note-rollback");
+    let created = store
+        .add_task("p1 rollback target", None, vec![], None, None)
+        .unwrap();
+    let card_path = Path::new(&created.path);
+    let before = fs::read_to_string(card_path).unwrap();
+
+    // Replace `.events.jsonl` with a directory so appending the event fails.
+    let events_path = store.tasks_path.join(".events.jsonl");
+    let _ = fs::remove_file(&events_path);
+    fs::create_dir_all(&events_path).unwrap();
+
+    let err = store.add_note("1", "claude", "should roll back", None);
+    assert!(
+        err.is_err(),
+        "expected add_note to fail when event log fails"
+    );
+    let after = fs::read_to_string(card_path).unwrap();
+    assert_eq!(after, before, "card file must be restored after rollback");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
 /// RED (Sourcery #27): doctor ignored archived cards and stuck dependents.
 #[test]
 fn test_doctor_checks_archive_and_stuck_dependents() {

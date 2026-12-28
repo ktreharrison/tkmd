@@ -1761,7 +1761,9 @@ views:
             None,
             &card.meta.title,
         ) {
-            let _ = rewrite_file_atomically(Path::new(&card.path), &original_raw);
+            if let Err(rb_err) = rewrite_file_atomically(Path::new(&card.path), &original_raw) {
+                bail!("{err:#}; card rollback also failed: {rb_err:#}");
+            }
             return Err(err);
         }
         Ok(card)

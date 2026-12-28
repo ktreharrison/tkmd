@@ -955,6 +955,8 @@ fn cpm_cli_renders_footer_and_dep_tree_matches_uppercase_id() {
     let sb = Sandbox::new("cpm-tree-cli");
     sb.ok(&["add", "p1", "first", "dur:1h"]);
     sb.ok(&["add", "p1", "second", "dur:2h", "needs:1"]);
+    sb.ok(&["add", "p1", "third", "dur:1h"]);
+    sb.ok(&["add", "p1", "fourth", "dur:1h", "needs:3"]);
 
     let cpm = sb.ok(&["dep", "--cpm"]);
     assert!(cpm.contains("tk-001"), "cpm:\n{cpm}");
@@ -965,4 +967,6 @@ fn cpm_cli_renders_footer_and_dep_tree_matches_uppercase_id() {
     let tree = sb.ok(&["dep", "--tree", "TK-002"]);
     assert!(tree.contains("tk-002"), "tree:\n{tree}");
     assert!(tree.contains("tk-001"), "tree:\n{tree}");
+    assert!(!tree.contains("tk-003"), "tree:\n{tree}");
+    assert!(!tree.contains("tk-004"), "tree:\n{tree}");
 }

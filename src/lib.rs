@@ -957,8 +957,7 @@ fn color_owner(owner: &str, width: usize) -> String {
     if owner.is_empty() {
         return format!("{DIM}{:<width$}{RESET}", "—", width = width);
     }
-    let truncated = analytics::truncate_vis(owner, width.saturating_sub(1));
-    let padded = format!("@{:<w$}", truncated, w = width.saturating_sub(1));
+    let padded = format!("@{}", analytics::pad_vis(owner, width.saturating_sub(1)));
     if model::is_human(owner) {
         format!("{BOLD}{GREEN}{}{RESET}", padded)
     } else {
@@ -967,25 +966,22 @@ fn color_owner(owner: &str, width: usize) -> String {
 }
 
 fn format_title_cell(title: &str, proj: Option<&str>, col_width: usize) -> String {
-    let proj_raw = proj.unwrap_or("");
+    let proj_raw = proj.map(crate::store::sanitize_text).unwrap_or_default();
     let proj_len = if proj_raw.is_empty() {
         0
     } else {
-        proj_raw.chars().count() + 1
+        analytics::display_width(&proj_raw) + 1
     };
 
-    // Show right-aligned [[project]] badge when at least 22 chars remain for the title itself
+    // Show right-aligned [[project]] badge when at least 22 cols remain for the title itself
     if !proj_raw.is_empty() && col_width >= proj_len + 22 {
         let max_title = col_width - proj_len;
         let t = analytics::truncate_vis(title, max_title);
-        let vis = t.chars().count() + proj_len;
+        let vis = analytics::display_width(&t) + proj_len;
         let pad = " ".repeat(col_width.saturating_sub(vis));
         format!("{t}{pad} {AQUA}{proj_raw}{RESET}")
     } else {
-        let t = analytics::truncate_vis(title, col_width);
-        let vis = t.chars().count();
-        let pad = " ".repeat(col_width.saturating_sub(vis));
-        format!("{t}{pad}")
+        analytics::pad_vis(title, col_width)
     }
 }
 
@@ -2386,8 +2382,7 @@ pub fn run() -> Result<()> {
                                     format!("{DIM}{:<10}{RESET}", cond_text)
                                 };
 
-                                let owner_fmt =
-                                    format!("@{}", analytics::truncate_vis(&t.owner, 7));
+                                let owner_fmt = format!("@{}", analytics::pad_vis(&t.owner, 7));
                                 let title_fmt = analytics::truncate_vis(&t.title, title_w);
                                 let es_str =
                                     crate::analytics::format_duration_concise(t.early_start);
@@ -2395,7 +2390,7 @@ pub fn run() -> Result<()> {
                                     crate::analytics::format_duration_concise(t.early_finish);
 
                                 println!(
-                                    "  {:<7} {:<5} {:<5} {:<5} {:<6} {} {:<8} {}",
+                                    "  {:<7} {:<5} {:<5} {:<5} {:<6} {} {} {}",
                                     t.id,
                                     t.duration_display,
                                     es_str,
@@ -3619,6 +3614,36 @@ mod tests {
         let cell = format_title_cell("Fix login screen", Some("[[auth]]"), 40);
         assert!(cell.contains("Fix login screen"));
         assert!(cell.contains("[[auth]]"));
+    }
+
+    #[test]
+    fn test_wide_text_padding_uses_display_width() {
+        let strip_ansi = |s: &str| {
+            let mut out = String::new();
+            let mut chars = s.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == '\x1b' && chars.peek() == Some(&'[') {
+                    chars.next();
+                    for nc in chars.by_ref() {
+                        if nc.is_ascii_alphabetic() {
+                            break;
+                        }
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            out
+        };
+
+        let title_plain = strip_ansi(&format_title_cell("日本語タイトル", None, 20));
+        assert_eq!(analytics::display_width(&title_plain), 20);
+
+        let proj_plain = strip_ansi(&format_title_cell("日本語タイトル", Some("[[案件]]"), 36));
+        assert_eq!(analytics::display_width(&proj_plain), 36);
+
+        let owner_plain = strip_ansi(&color_owner("太郎", 9));
+        assert_eq!(analytics::display_width(&owner_plain), 9);
     }
 
     #[test]

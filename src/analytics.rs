@@ -179,7 +179,7 @@ fn char_display_width(c: char) -> usize {
     1
 }
 
-fn display_width(s: &str) -> usize {
+pub(crate) fn display_width(s: &str) -> usize {
     s.chars().map(char_display_width).sum()
 }
 
@@ -209,7 +209,7 @@ pub(crate) fn truncate_vis(s: &str, max_cols: usize) -> String {
     out
 }
 
-fn pad_vis(s: &str, cols: usize) -> String {
+pub(crate) fn pad_vis(s: &str, cols: usize) -> String {
     let t = truncate_vis(s, cols);
     let w = display_width(&t);
     if w >= cols {
