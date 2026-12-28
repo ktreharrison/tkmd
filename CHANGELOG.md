@@ -5,9 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.6.0] - 2026-12-27
+
+### Added
+- **`--json` across read commands and `--compact` on `tk ls --json` (#33):** `show`, `review`, `stats`, and `history` now accept `--json` (backed by `StatsReport`, `HistoryEntryJson`, `print_stats_json`, and `print_history_json`). `tk ls --json --compact` reuses MCP `card_summary` to omit card bodies. Multi-ID `review --json` pre-validates IDs and still emits already-committed entries if a later item fails.
+- **Individual DoD item check-off (#34):** Added `tk dod <id> <index> [--uncheck] [-a <actor>]` (alias `check`), MCP tool `task_dod_check` (with checked `usize::try_from` index conversion), and `TaskStore::set_dod_item_checked`. Toggling syncs both Markdown checkboxes and frontmatter `dod`, invalidates `pending-close` reviews back to `in-progress`, rejects `done`/`archived` tasks, logs events to the owning peer store, and rolls back card writes if event logging fails.
+- **Existing-config overwrite protection on `tk init` (#13):** Added `existing_local_config` (checking `.tkmd.toml`, `tkmd.toml`, `.tkmd/config.toml`, `.taskmd.toml`, `taskmd.toml`, and `.taskmd/config.toml`) and a `--force` flag on `tk init`. Local and global `init` refuse to overwrite an existing config unless `--force` is passed.
+- **Cross-platform `CardLock` advisory locking and Windows CI (#39):** Implemented exclusive advisory file locking for non-Unix targets using `create_new` lock files, added `windows-latest` to the CI test matrix, and added higher-scale concurrency stress tests (`high_concurrency_adds_stay_unique_and_leave_no_stale_lock_file`, `sustained_add_bursts_never_skip_or_reuse_ids`; #38).
+
+### Changed
+- **`TaskStore::init_workspace` signature (#13):** Added an 8th parameter `force: bool`.
+- **`CpmAnalysis` fields (#15, #17):** Added `has_cycle: bool` and `cycle_edges: Vec<(String, String)>`.
+- **`AGENTS.md` (#14, #18):** Clarified that the interactive terminal check is a workflow harness rather than authentication (linking to the trust model) and fixed the Step 5 MCP tool example (`task_submit_review` / `note`).
+- **CI and release workflows (#28):** Pinned GitHub Actions in `.github/workflows/ci.yml` and `.github/workflows/release.yml` to full commit SHAs and restricted CI `GITHUB_TOKEN` permissions to `contents: read`.
 
 ### Fixed
+- **Windows startup stack overflow (#31):** Both `tk` and `tkmd` now run their CLI bodies on a thread with an 8 MiB stack, plus Windows path/hook/receipt fixes uncovered by the new `windows-latest` CI job.
+- **All remaining stdout/stderr control-byte leaks (#20):** Sanitized `resume_command()` for space-containing session IDs and routed remaining title, owner, and actor prints (AON, `--cpm`, `--gantt`, `--mermaid`, `review`, `note`, `update`, `done_message`, `stats`, `fzf`, `hook`, `export`, `tree`, `cli_approval`) through `sanitize_text`.
+- **Wide Unicode/CJK owner alignment in Gantt:** Added display-width helpers (`char_display_width`, `display_width`, `pad_vis`) so wide characters in owners do not shift columns.
+- **`.obsidian/types.json` hardening on `tk init` (#27):** Rejects invalid JSON, non-object JSON, non-object `types` fields, and dangling symlinks (via `symlink_metadata`), locks read-merge-write, skips rewriting when unchanged, and writes via `rewrite_file_atomically`.
+- **`tk dep --cpm --json` ANSI escape leak (#35):** `generate_cpm_summary_long` now emits plain text without `\x1b` escape codes, and `print_json_value` only colorizes JSON when `force_color` (`--color`) is explicitly passed.
+- **CPM critical-path arrows for independent parallel tasks (#36):** Added `format_critical_path` (with DFS over all maximal directed paths) so `➔` only connects actual `blocked_by` edges, preserves branching/diamond edges, and separates independent parallel critical tasks with `, `.
+- **`tk stats` Sign-Off Bottleneck wait time (#37):** Extracted `compute_stats_from_data` to separate active `pending-close` wait age from historical completed sign-off wait time in both Section 2 and Section 6.
+- **FFI safety documentation (#29):** Added `// SAFETY:` comments documenting ABI and call-site invariants on all `unsafe` FFI blocks and call sites (`flock`, `kill`, `ioctl`).
 - **Sanitization closes the gaps a PR review found in the #20 fix below.** Details, DoD text, and note/review/completion actors are now sanitized at write time too (previously only title/owner/`add_note`'s note were). `tk show`'s body print, and the shared `truncate_str`/`truncate_vis` table-cell renderers `tk ls`/`tk h`/the Gantt/AON/DSM views already route title/owner/actor through, now also sanitize at render time — closing the gap for a card written before this PR, or hand-edited outside `tk`, not only new writes.
 - **The CPM cycle check no longer reports a valid schedule as circular.** The id-position heuristic copied from `--dsm` flagged *any* lower-id task depending on a later-id one, even with no path back. `has_cycle`/`cycle_edges` are now computed from Kahn's-algorithm reachability (a byproduct of the existing topological sort, not a second scan), which only fires on an actual cycle and runs in O(V+E) instead of O(n²).
 - **CPM's tie-break queue is a `BTreeSet`, not a `VecDeque`.** A task that only became ready after an earlier pop could still land after an unrelated, higher-ID task that was already queued; popping the lowest ready ID every time makes the ordering match the tie-break rule, not just "deterministic but not ID-sorted in every case."
@@ -22,6 +42,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **An agent harness identified only by `KIRO_SESSION_ID` is now recognized as an agent (#24, narrow fix).** It fell through `detect_env_session_id`'s fixed list, so `[policy] allow_non_tty_yes = true` (meant for non-TTY *human* runners like Raycast) silently also let that harness bypass the human sign-off gate with `-y`, and `tk u` generated an unrunnable resume command for it. `KIRO_SESSION_ID` is added to the list. Whether a hardcoded, enumerated list is the right long-term mechanism is tracked on the issue, not changed here.
 - **`tk d --help`'s `-a`/`--actor` line no longer says "(log context only)" (#16).** Passing an actor that doesn't match the task's owner hard-fails the command; the text now says so, matching `tk r --help`'s wording for the same flag.
 - **`AGENTS.md`'s Step 5 MCP example now calls the MCP tool that actually exists (#14).** It documented `task_review({ ..., notes })`; the live tool is `task_submit_review({ ..., note })` (singular).
+
+### Security
+- **Dependency bumps (PR #25):** Updated `serde_json` `1.0.154` -> `1.0.157` (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659) and `serde` `1.0.229` -> `1.0.230`.
 
 ## [0.5.0] - 2026-12-20
 
