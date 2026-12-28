@@ -7,16 +7,17 @@ unsafe extern "C" {
     fn flock(fd: i32, operation: i32) -> i32;
 }
 
-/// Advisory exclusive lock on a card. The lock lives as long as this value: the `File`
-/// must stay open, because closing the descriptor releases the `flock`.
-#[cfg(unix)]
+/// Advisory exclusive lock on a card. The lock lives as long as this value: on Unix the
+/// `File` must stay open because closing the descriptor releases `flock`; on non-Unix it is
+/// backed by the standard library's cross-platform file lock (`File::lock` / `File::unlock`,
+/// resolving to `LockFileEx` on Windows).
 pub struct CardLock {
     file: std::fs::File,
     lock_path: PathBuf,
 }
 
-#[cfg(unix)]
 impl CardLock {
+    /// Hidden sibling (`.tk-001-x.lock`) so lock files stay out of Obsidian and `ls`.
     pub fn lock_path_for(path: &Path) -> PathBuf {
         if path.is_file() || path.extension().is_some() {
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("card");
@@ -25,7 +26,10 @@ impl CardLock {
             path.join(".lock")
         }
     }
+}
 
+#[cfg(unix)]
+impl CardLock {
     pub fn acquire_exclusive(path: &Path) -> Result<Self> {
         use std::os::unix::fs::MetadataExt;
         use std::os::unix::io::AsRawFd;
@@ -94,29 +98,8 @@ impl Drop for CardLock {
     }
 }
 
-/// Advisory exclusive lock on non-Unix platforms (Windows), backed by the standard library's
-/// own cross-platform file lock (`File::lock` / `File::unlock`, stable since Rust 1.89): it
-/// resolves to `LockFileEx` on Windows under the hood, so this needs no extra crate. The lock
-/// lives as long as this value, same as the Unix lock above.
-#[cfg(not(unix))]
-pub struct CardLock {
-    file: std::fs::File,
-    lock_path: PathBuf,
-}
-
 #[cfg(not(unix))]
 impl CardLock {
-    /// Hidden sibling (`.tk-001-x.lock`), matching the Unix lock's naming so lock files stay
-    /// out of Obsidian and `ls` on every platform.
-    pub fn lock_path_for(path: &Path) -> PathBuf {
-        if path.is_file() || path.extension().is_some() {
-            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("card");
-            path.with_file_name(format!(".{}.lock", stem))
-        } else {
-            path.join(".lock")
-        }
-    }
-
     /// Unlike the Unix lock, this needs no post-lock identity check (dev/ino there; two
     /// stable-API attempts here -- a content token, then `creation_time()` -- each broke
     /// against a different real Windows constraint, both found on windows-latest CI: an

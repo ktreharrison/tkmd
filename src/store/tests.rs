@@ -3378,3 +3378,44 @@ resume_cmd = "evil-cmd -r {{sid}}"
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_replace_h2_section_covers_all_cases() {
+    let body = "# Title\n\n## Automated Eval\n```bash\nexit 1\n```\n\n## Execution Log\n- item\n";
+    assert_eq!(
+        replace_h2_section(
+            body,
+            "## Automated Eval",
+            "## Automated Eval\n```bash\nexit 0\n```",
+            None
+        ),
+        "# Title\n\n## Automated Eval\n```bash\nexit 0\n```\n\n## Execution Log\n- item\n"
+    );
+    assert_eq!(
+        replace_h2_section(
+            "# Title\n\n## Automated Eval\nold",
+            "## Automated Eval",
+            "## Automated Eval\nnew",
+            None
+        ),
+        "# Title\n\n## Automated Eval\nnew\n"
+    );
+    assert_eq!(
+        replace_h2_section(
+            "# Title\n\n## Execution Log\n- item\n",
+            "## Agent Sessions",
+            "## Agent Sessions\n- s1",
+            Some("\n## Execution Log")
+        ),
+        "# Title\n\n## Agent Sessions\n- s1\n\n## Execution Log\n- item\n"
+    );
+    assert_eq!(
+        replace_h2_section(
+            "# Title\n",
+            "## Automated Eval",
+            "## Automated Eval\nnew",
+            None
+        ),
+        "# Title\n\n## Automated Eval\nnew\n"
+    );
+}

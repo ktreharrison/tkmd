@@ -895,29 +895,12 @@ views:
         }
         let section_block = md_lines.join("\n");
 
-        if let Some(start_idx) = card.body.find("## Agent Sessions") {
-            let after_header = &card.body[start_idx + "## Agent Sessions".len()..];
-            if let Some(next_sec_rel) = after_header.find("\n## ") {
-                let end_idx = start_idx + "## Agent Sessions".len() + next_sec_rel;
-                card.body = format!(
-                    "{}{}\n{}",
-                    &card.body[..start_idx],
-                    section_block,
-                    &card.body[end_idx..]
-                );
-            } else {
-                card.body = format!("{}{}\n", &card.body[..start_idx], section_block);
-            }
-        } else if let Some(exec_idx) = card.body.find("\n## Execution Log") {
-            card.body = format!(
-                "{}\n\n{}\n\n{}",
-                card.body[..exec_idx].trim_end(),
-                section_block,
-                &card.body[exec_idx + 1..]
-            );
-        } else {
-            card.body = format!("{}\n\n{}\n", card.body.trim_end(), section_block);
-        }
+        card.body = replace_h2_section(
+            &card.body,
+            "## Agent Sessions",
+            &section_block,
+            Some("\n## Execution Log"),
+        );
     }
 
     /// Next free id. Counts live cards, archived cards and every id in the event log, so a
@@ -1662,22 +1645,12 @@ views:
                 .map(|item| format!("- [ ] {}", sanitize_text(item)))
                 .collect();
             let new_dod_block = format!("## Definition of Done (DoD)\n{}", dod_lines.join("\n"));
-            if let Some(dod_idx) = card.body.find("## Definition of Done (DoD)") {
-                let after = &card.body[dod_idx + "## Definition of Done (DoD)".len()..];
-                if let Some(next_h2) = after.find("\n## ") {
-                    let end_idx = dod_idx + "## Definition of Done (DoD)".len() + next_h2;
-                    card.body = format!(
-                        "{}{}\n{}",
-                        &card.body[..dod_idx],
-                        new_dod_block,
-                        &card.body[end_idx..]
-                    );
-                } else {
-                    card.body = format!("{}{}\n", &card.body[..dod_idx], new_dod_block);
-                }
-            } else {
-                card.body = format!("{}\n\n{}\n", card.body.trim_end(), new_dod_block);
-            }
+            card.body = replace_h2_section(
+                &card.body,
+                "## Definition of Done (DoD)",
+                &new_dod_block,
+                None,
+            );
             changes.push(format!("updated {} DoD item(s)", new_dod.len()));
             if card.meta.status == TaskStatus::PendingClose {
                 card.meta.status = TaskStatus::InProgress;
@@ -1691,22 +1664,7 @@ views:
             card.meta.eval = Some(e.clone());
             card.meta.eval_status = None;
             let eval_block = format!("## Automated Eval\n```bash\n{}\n```", e);
-            if let Some(eval_idx) = card.body.find("## Automated Eval") {
-                let after = &card.body[eval_idx + "## Automated Eval".len()..];
-                if let Some(next_h2) = after.find("\n## ") {
-                    let end_idx = eval_idx + "## Automated Eval".len() + next_h2;
-                    card.body = format!(
-                        "{}{}\n{}",
-                        &card.body[..eval_idx],
-                        eval_block,
-                        &card.body[end_idx..]
-                    );
-                } else {
-                    card.body = format!("{}{}\n", &card.body[..eval_idx], eval_block);
-                }
-            } else {
-                card.body = format!("{}\n\n{}\n", card.body.trim_end(), eval_block);
-            }
+            card.body = replace_h2_section(&card.body, "## Automated Eval", &eval_block, None);
             changes.push(format!("eval -> '{}'", e));
             if card.meta.approved_eval.as_deref().is_some_and(|a| a != e) {
                 card.meta.approved_eval = None;
@@ -1763,6 +1721,52 @@ views:
         Ok(card)
     }
 
+    fn mutate_open_card_locked<'a, F>(
+        &self,
+        query: &str,
+        closed_reason: &str,
+        mutate: F,
+    ) -> Result<TaskCard>
+    where
+        F: FnOnce(&mut TaskCard) -> Result<CardMutationEvent<'a>>,
+    {
+        let found = self.find_task(query)?;
+        let _lock = Self::lock_card(Path::new(&found.path))?;
+        let original_raw = fs::read_to_string(&found.path)
+            .with_context(|| format!("Failed to read task file {:?}", found.path))?;
+        let mut card = Self::read_card(Path::new(&found.path))?;
+        card.scope = found.scope;
+        if matches!(card.meta.status, TaskStatus::Done | TaskStatus::Archived) {
+            bail!(
+                "{} is `{}`; {}",
+                card.meta.id,
+                card.meta.status.as_str(),
+                closed_reason
+            );
+        }
+        let from_status = card.meta.status.as_str().to_string();
+        let ev = mutate(&mut card)?;
+        card.meta.updated = Local::now().format("%Y-%m-%d").to_string();
+
+        let target_store = self.owning_peer(&card).unwrap_or(self);
+        target_store.write_card(&card)?;
+        let to_status = card.meta.status.as_str().to_string();
+        if let Err(err) = target_store.log_event(
+            &card.meta.id,
+            ev.action,
+            &ev.actor,
+            ev.session_id,
+            Some(&from_status),
+            &to_status,
+            None,
+            &card.meta.title,
+        ) {
+            let _ = rewrite_file_atomically(Path::new(&card.path), &original_raw);
+            return Err(err);
+        }
+        Ok(card)
+    }
+
     /// Append a note to a card's execution log, and nothing else: spec, DoD, eval, owner and
     /// status are untouched. Lets agents explain drift ("built X instead of Y because ...")
     /// without editing what they are judged against. Refused on done and archived cards.
@@ -1780,41 +1784,23 @@ views:
         if note.chars().count() > MAX_NOTE_CHARS {
             bail!("Note is longer than {} characters", MAX_NOTE_CHARS);
         }
-        let found = self.find_task(query)?;
-        let _lock = Self::lock_card(Path::new(&found.path))?;
-        let mut card = Self::read_card(Path::new(&found.path))?;
-        card.scope = found.scope;
-        if matches!(card.meta.status, TaskStatus::Done | TaskStatus::Archived) {
-            bail!(
-                "{} is `{}`; notes are only accepted on open tasks",
-                card.meta.id,
-                card.meta.status.as_str()
-            );
-        }
         let actor = sanitize_text(actor.trim().trim_start_matches('@'));
-        let now_ts = Local::now().format("%Y-%m-%d %H:%M").to_string();
-        card.body = format!(
-            "{}\n- `{}`: {}`{}`: {}",
-            card.body.trim_end(),
-            now_ts,
-            NOTE_MARKER,
-            actor,
-            note
-        );
-        card.meta.updated = Local::now().format("%Y-%m-%d").to_string();
-        self.write_card(&card)?;
-        let status = card.meta.status.as_str().to_string();
-        self.log_event(
-            &card.meta.id,
-            "note",
-            &actor,
-            session_id,
-            Some(&status),
-            &status,
-            None,
-            &card.meta.title,
-        )?;
-        Ok(card)
+        self.mutate_open_card_locked(query, "notes are only accepted on open tasks", |card| {
+            let now_ts = Local::now().format("%Y-%m-%d %H:%M").to_string();
+            card.body = format!(
+                "{}\n- `{}`: {}`{}`: {}",
+                card.body.trim_end(),
+                now_ts,
+                NOTE_MARKER,
+                actor,
+                note
+            );
+            Ok(CardMutationEvent {
+                action: "note",
+                actor,
+                session_id,
+            })
+        })
     }
 
     /// Check or uncheck a 1-based DoD checklist item inside `## Definition of Done (DoD)`.
@@ -1828,134 +1814,109 @@ views:
         if index_1based == 0 {
             bail!("DoD item index must be >= 1");
         }
-        let found = self.find_task(query)?;
-        let _lock = Self::lock_card(Path::new(&found.path))?;
-        let original_raw = fs::read_to_string(&found.path)
-            .with_context(|| format!("Failed to read task file {:?}", found.path))?;
-        let mut card = Self::read_card(Path::new(&found.path))?;
-        card.scope = found.scope;
-
-        if matches!(card.meta.status, TaskStatus::Done | TaskStatus::Archived) {
-            bail!(
-                "{} is `{}`; DoD items can only be toggled on open tasks",
-                card.meta.id,
-                card.meta.status.as_str()
-            );
-        }
-
-        const HEADER: &str = "## Definition of Done (DoD)";
-        let Some(dod_idx) = card.body.find(HEADER) else {
-            bail!("Task {} has no DoD checklist section", card.meta.id);
-        };
-        let section_start = dod_idx + HEADER.len();
-        let after = &card.body[section_start..];
-        let section_end = after
-            .find("\n## ")
-            .map(|rel| section_start + rel)
-            .unwrap_or(card.body.len());
-
-        let section = &card.body[section_start..section_end];
-        let mut updated_lines: Vec<String> = Vec::new();
-        let mut current_idx = 0usize;
-        let mut matched_text: Option<String> = None;
-
-        for line in section.split('\n') {
-            let trimmed = line.trim_start();
-            let rest = trimmed
-                .strip_prefix("- [ ] ")
-                .or_else(|| trimmed.strip_prefix("- [x] "))
-                .or_else(|| trimmed.strip_prefix("- [X] "));
-            if let Some(item_text) = rest {
-                current_idx += 1;
-                if current_idx == index_1based {
-                    let indent = &line[..line.len() - trimmed.len()];
-                    let mark = if checked { "x" } else { " " };
-                    updated_lines.push(format!("{indent}- [{mark}] {item_text}"));
-                    matched_text = Some(item_text.to_string());
-                    continue;
-                }
-            }
-            updated_lines.push(line.to_string());
-        }
-
-        if matched_text.is_none() {
-            bail!(
-                "DoD item {} out of range (task {} has {} item(s))",
-                index_1based,
-                card.meta.id,
-                current_idx
-            );
-        }
-
-        // Keep frontmatter `dod` checklist state in sync with the body for review summaries/JSON.
-        if let Some(meta_item) = card.meta.dod.get_mut(index_1based - 1) {
-            let plain = meta_item
-                .trim_start()
-                .strip_prefix("[x] ")
-                .or_else(|| meta_item.trim_start().strip_prefix("[X] "))
-                .or_else(|| meta_item.trim_start().strip_prefix("[ ] "))
-                .or_else(|| meta_item.trim_start().strip_prefix("✓ "))
-                .unwrap_or(meta_item.trim_start())
-                .to_string();
-            *meta_item = if checked {
-                format!("[x] {plain}")
-            } else {
-                plain
-            };
-        }
-
-        let from_status = card.meta.status.as_str().to_string();
-        let mut invalidated_review = false;
-        if card.meta.status == TaskStatus::PendingClose {
-            card.meta.status = TaskStatus::InProgress;
-            card.meta.receipt = None;
-            invalidated_review = true;
-        }
-
-        let new_section = updated_lines.join("\n");
-        card.body = format!(
-            "{}{}{}",
-            &card.body[..section_start],
-            new_section,
-            &card.body[section_end..]
-        );
         let actor = sanitize_text(actor.trim().trim_start_matches('@'));
-        let now_ts = Local::now().format("%Y-%m-%d %H:%M").to_string();
-        let verb = if checked { "checked" } else { "unchecked" };
-        let review_note = if invalidated_review {
-            " (status -> in-progress; review invalidated by DoD change)"
-        } else {
-            ""
-        };
-        card.body = format!(
-            "{}\n- `{}`: DoD #{} {} by `{}`{}",
-            card.body.trim_end(),
-            now_ts,
-            index_1based,
-            verb,
-            actor,
-            review_note
-        );
-        card.meta.updated = Local::now().format("%Y-%m-%d").to_string();
+        self.mutate_open_card_locked(
+            query,
+            "DoD items can only be toggled on open tasks",
+            |card| {
+                const HEADER: &str = "## Definition of Done (DoD)";
+                let Some(dod_idx) = card.body.find(HEADER) else {
+                    bail!("Task {} has no DoD checklist section", card.meta.id);
+                };
+                let section_start = dod_idx + HEADER.len();
+                let after = &card.body[section_start..];
+                let section_end = after
+                    .find("\n## ")
+                    .map(|rel| section_start + rel)
+                    .unwrap_or(card.body.len());
 
-        let target_store = self.owning_peer(&card).unwrap_or(self);
-        target_store.write_card(&card)?;
+                let section = &card.body[section_start..section_end];
+                let mut updated_lines: Vec<String> = Vec::new();
+                let mut current_idx = 0usize;
+                let mut matched_text: Option<String> = None;
 
-        let to_status = card.meta.status.as_str().to_string();
-        if let Err(err) = target_store.log_event(
-            &card.meta.id,
-            if checked { "dod-check" } else { "dod-uncheck" },
-            &actor,
-            None,
-            Some(&from_status),
-            &to_status,
-            None,
-            &card.meta.title,
-        ) {
-            let _ = rewrite_file_atomically(Path::new(&card.path), &original_raw);
-            return Err(err);
-        }
-        Ok(card)
+                for line in section.split('\n') {
+                    let trimmed = line.trim_start();
+                    let rest = trimmed
+                        .strip_prefix("- [ ] ")
+                        .or_else(|| trimmed.strip_prefix("- [x] "))
+                        .or_else(|| trimmed.strip_prefix("- [X] "));
+                    if let Some(item_text) = rest {
+                        current_idx += 1;
+                        if current_idx == index_1based {
+                            let indent = &line[..line.len() - trimmed.len()];
+                            let mark = if checked { "x" } else { " " };
+                            updated_lines.push(format!("{indent}- [{mark}] {item_text}"));
+                            matched_text = Some(item_text.to_string());
+                            continue;
+                        }
+                    }
+                    updated_lines.push(line.to_string());
+                }
+
+                if matched_text.is_none() {
+                    bail!(
+                        "DoD item {} out of range (task {} has {} item(s))",
+                        index_1based,
+                        card.meta.id,
+                        current_idx
+                    );
+                }
+
+                // Keep frontmatter `dod` checklist state in sync with the body for review summaries/JSON.
+                if let Some(meta_item) = card.meta.dod.get_mut(index_1based - 1) {
+                    let plain = meta_item
+                        .trim_start()
+                        .strip_prefix("[x] ")
+                        .or_else(|| meta_item.trim_start().strip_prefix("[X] "))
+                        .or_else(|| meta_item.trim_start().strip_prefix("[ ] "))
+                        .or_else(|| meta_item.trim_start().strip_prefix("✓ "))
+                        .unwrap_or(meta_item.trim_start())
+                        .to_string();
+                    *meta_item = if checked {
+                        format!("[x] {plain}")
+                    } else {
+                        plain
+                    };
+                }
+
+                let mut invalidated_review = false;
+                if card.meta.status == TaskStatus::PendingClose {
+                    card.meta.status = TaskStatus::InProgress;
+                    card.meta.receipt = None;
+                    invalidated_review = true;
+                }
+
+                let new_section = updated_lines.join("\n");
+                card.body = format!(
+                    "{}{}{}",
+                    &card.body[..section_start],
+                    new_section,
+                    &card.body[section_end..]
+                );
+                let now_ts = Local::now().format("%Y-%m-%d %H:%M").to_string();
+                let verb = if checked { "checked" } else { "unchecked" };
+                let review_note = if invalidated_review {
+                    " (status -> in-progress; review invalidated by DoD change)"
+                } else {
+                    ""
+                };
+                card.body = format!(
+                    "{}\n- `{}`: DoD #{} {} by `{}`{}",
+                    card.body.trim_end(),
+                    now_ts,
+                    index_1based,
+                    verb,
+                    actor,
+                    review_note
+                );
+                Ok(CardMutationEvent {
+                    action: if checked { "dod-check" } else { "dod-uncheck" },
+                    actor,
+                    session_id: None,
+                })
+            },
+        )
     }
 
     /// Add dependency: `dependent_id` will be blocked by `blocker_ids`.
@@ -2427,6 +2388,40 @@ pub fn notes_since_claim(card: &TaskCard) -> Vec<String> {
         .filter(|l| l.starts_with("- `") && l.contains(&format!(": {}`", NOTE_MARKER)))
         .map(|l| l.trim_start_matches("- ").to_string())
         .collect()
+}
+
+struct CardMutationEvent<'a> {
+    action: &'a str,
+    actor: String,
+    session_id: Option<&'a str>,
+}
+
+fn replace_h2_section(
+    body: &str,
+    heading: &str,
+    new_block: &str,
+    insert_before: Option<&str>,
+) -> String {
+    if let Some(start_idx) = body.find(heading) {
+        let after_header = &body[start_idx + heading.len()..];
+        if let Some(next_sec_rel) = after_header.find("\n## ") {
+            let end_idx = start_idx + heading.len() + next_sec_rel;
+            format!("{}{}\n{}", &body[..start_idx], new_block, &body[end_idx..])
+        } else {
+            format!("{}{}\n", &body[..start_idx], new_block)
+        }
+    } else if let Some(anchor) = insert_before
+        && let Some(anchor_idx) = body.find(anchor)
+    {
+        format!(
+            "{}\n\n{}\n\n{}",
+            body[..anchor_idx].trim_end(),
+            new_block,
+            &body[anchor_idx + 1..]
+        )
+    } else {
+        format!("{}\n\n{}\n", body.trim_end(), new_block)
+    }
 }
 
 pub(crate) fn replace_details(body: &str, details: &str) -> String {
