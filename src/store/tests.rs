@@ -3348,7 +3348,7 @@ fn test_local_config_cannot_register_agent_policy() {
         format!(
             r#"
 mode = "cli"
-vault_path = "{}"
+vault_path = '{}'
 tasks_dir = "tasks"
 default_owner = "tester"
 [policy]
