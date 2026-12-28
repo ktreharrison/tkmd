@@ -141,8 +141,7 @@ pub fn format_duration_concise(secs: u64) -> String {
     }
 }
 
-/// Same render-time backstop as `lib.rs`'s `truncate_str` (issue #20 / sourcery-finding-11):
-/// every title/actor this module prints (history, Gantt, AON, DSM) passes through here.
+/// Render-time sanitization and terminal column width helpers shared across CLI and analytics.
 fn char_display_width(c: char) -> usize {
     let cp = c as u32;
     if matches!(
@@ -180,11 +179,11 @@ fn char_display_width(c: char) -> usize {
     1
 }
 
-fn display_width(s: &str) -> usize {
+pub(crate) fn display_width(s: &str) -> usize {
     s.chars().map(char_display_width).sum()
 }
 
-fn truncate_vis(s: &str, max_cols: usize) -> String {
+pub(crate) fn truncate_vis(s: &str, max_cols: usize) -> String {
     let s = crate::store::sanitize_text(s);
     if max_cols == 0 {
         return String::new();
@@ -210,7 +209,7 @@ fn truncate_vis(s: &str, max_cols: usize) -> String {
     out
 }
 
-fn pad_vis(s: &str, cols: usize) -> String {
+pub(crate) fn pad_vis(s: &str, cols: usize) -> String {
     let t = truncate_vis(s, cols);
     let w = display_width(&t);
     if w >= cols {

@@ -1646,6 +1646,72 @@ fn test_closing_a_peer_task_cascades_in_the_peer_store() {
     let _ = fs::remove_dir_all(&ltmp);
 }
 
+#[test]
+fn test_add_note_on_peer_card_logs_in_peer_store() {
+    let (mut global, gtmp) = hardening_store("note-peer-global");
+    global
+        .add_task("p1 global note target", None, vec![], None, None)
+        .unwrap();
+    let (mut local, ltmp) = hardening_store("note-peer-local");
+    local.scope = CardScope::Local;
+    global.scope = CardScope::Global;
+    local.peer = Some(Box::new(global));
+    local.active_scope = ScopeSelection::Auto;
+
+    local
+        .add_note("1", "claude", "routed to peer", None)
+        .unwrap();
+
+    let peer = local.peer.as_ref().unwrap();
+    let card = peer.find_task("1").unwrap();
+    assert!(
+        card.body.contains("routed to peer"),
+        "peer card missing note:\n{}",
+        card.body
+    );
+    let peer_events = fs::read_to_string(peer.tasks_path.join(".events.jsonl")).unwrap();
+    assert!(
+        peer_events.contains("\"action\":\"note\""),
+        "peer event log missing note event:\n{peer_events}"
+    );
+    let local_events_path = local.tasks_path.join(".events.jsonl");
+    if local_events_path.exists() {
+        let local_events = fs::read_to_string(&local_events_path).unwrap();
+        assert!(
+            !local_events.contains("\"action\":\"note\""),
+            "note event leaked into local store:\n{local_events}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&gtmp);
+    let _ = fs::remove_dir_all(&ltmp);
+}
+
+#[test]
+fn test_add_note_rolls_back_card_when_event_log_fails() {
+    let (store, tmp) = hardening_store("note-rollback");
+    let created = store
+        .add_task("p1 rollback target", None, vec![], None, None)
+        .unwrap();
+    let card_path = Path::new(&created.path);
+    let before = fs::read_to_string(card_path).unwrap();
+
+    // Replace `.events.jsonl` with a directory so appending the event fails.
+    let events_path = store.tasks_path.join(".events.jsonl");
+    let _ = fs::remove_file(&events_path);
+    fs::create_dir_all(&events_path).unwrap();
+
+    let err = store.add_note("1", "claude", "should roll back", None);
+    assert!(
+        err.is_err(),
+        "expected add_note to fail when event log fails"
+    );
+    let after = fs::read_to_string(card_path).unwrap();
+    assert_eq!(after, before, "card file must be restored after rollback");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
 /// RED (Sourcery #27): doctor ignored archived cards and stuck dependents.
 #[test]
 fn test_doctor_checks_archive_and_stuck_dependents() {
@@ -3377,4 +3443,45 @@ resume_cmd = "evil-cmd -r {{sid}}"
     );
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_replace_h2_section_covers_all_cases() {
+    let body = "# Title\n\n## Automated Eval\n```bash\nexit 1\n```\n\n## Execution Log\n- item\n";
+    assert_eq!(
+        replace_h2_section(
+            body,
+            "## Automated Eval",
+            "## Automated Eval\n```bash\nexit 0\n```",
+            None
+        ),
+        "# Title\n\n## Automated Eval\n```bash\nexit 0\n```\n\n## Execution Log\n- item\n"
+    );
+    assert_eq!(
+        replace_h2_section(
+            "# Title\n\n## Automated Eval\nold",
+            "## Automated Eval",
+            "## Automated Eval\nnew",
+            None
+        ),
+        "# Title\n\n## Automated Eval\nnew\n"
+    );
+    assert_eq!(
+        replace_h2_section(
+            "# Title\n\n## Execution Log\n- item\n",
+            "## Agent Sessions",
+            "## Agent Sessions\n- s1",
+            Some("\n## Execution Log")
+        ),
+        "# Title\n\n## Agent Sessions\n- s1\n\n## Execution Log\n- item\n"
+    );
+    assert_eq!(
+        replace_h2_section(
+            "# Title\n",
+            "## Automated Eval",
+            "## Automated Eval\nnew",
+            None
+        ),
+        "# Title\n\n## Automated Eval\nnew\n"
+    );
 }

@@ -891,3 +891,82 @@ fn dod_check_cli_toggles_individual_items() {
     let (_, text2) = sb.cards().into_iter().next().unwrap();
     assert!(text2.contains("- [ ] first criterion"), "card:\n{text2}");
 }
+
+#[test]
+fn store_free_commands_run_without_creating_config_and_init_protects_overwrite() {
+    let sb = Sandbox::new("store-free-init");
+    let global_cfg = sb.root.join("home/.config/tkmd/config.toml");
+    let target = sb.vault().to_string_lossy().to_string();
+
+    let run_global = |args: &[&str]| {
+        sb.cmd(args)
+            .env_remove("TASKMD_DIR")
+            .output()
+            .expect("failed to run tk")
+    };
+
+    let banner = run_global(&["banner"]);
+    assert!(banner.status.success(), "banner failed: {:?}", banner);
+    assert!(String::from_utf8_lossy(&banner.stdout).contains("tkmd"));
+    assert!(
+        !global_cfg.exists(),
+        "tk banner must not create global config"
+    );
+
+    let comp = run_global(&["completions", "bash"]);
+    assert!(comp.status.success(), "completions failed: {:?}", comp);
+    assert!(!comp.stdout.is_empty());
+    assert!(
+        !global_cfg.exists(),
+        "tk completions must not create global config"
+    );
+
+    let init1 = run_global(&["init", "--cli", "--path", &target, "--owner", "tester"]);
+    assert!(
+        init1.status.success(),
+        "first init failed: {}",
+        String::from_utf8_lossy(&init1.stderr)
+    );
+    assert!(global_cfg.is_file(), "first init must write global config");
+
+    let init2 = run_global(&["init", "--cli", "--path", &target, "--owner", "tester"]);
+    assert!(
+        !init2.status.success(),
+        "second init without --force must fail"
+    );
+    let stderr2 = String::from_utf8_lossy(&init2.stderr);
+    assert!(
+        stderr2.contains("--force"),
+        "expected --force hint in stderr, got: {stderr2}"
+    );
+
+    let init3 = run_global(&[
+        "init", "--cli", "--path", &target, "--owner", "tester", "--force",
+    ]);
+    assert!(
+        init3.status.success(),
+        "init --force failed: {}",
+        String::from_utf8_lossy(&init3.stderr)
+    );
+}
+
+#[test]
+fn cpm_cli_renders_footer_and_dep_tree_matches_uppercase_id() {
+    let sb = Sandbox::new("cpm-tree-cli");
+    sb.ok(&["add", "p1", "first", "dur:1h"]);
+    sb.ok(&["add", "p1", "second", "dur:2h", "needs:1"]);
+    sb.ok(&["add", "p1", "third", "dur:1h"]);
+    sb.ok(&["add", "p1", "fourth", "dur:1h", "needs:3"]);
+
+    let cpm = sb.ok(&["dep", "--cpm"]);
+    assert!(cpm.contains("tk-001"), "cpm:\n{cpm}");
+    assert!(cpm.contains("tk-002"), "cpm:\n{cpm}");
+    assert!(cpm.contains("Duration:"), "cpm:\n{cpm}");
+    assert!(cpm.contains("Summary:"), "cpm:\n{cpm}");
+
+    let tree = sb.ok(&["dep", "--tree", "TK-002"]);
+    assert!(tree.contains("tk-002"), "tree:\n{tree}");
+    assert!(tree.contains("tk-001"), "tree:\n{tree}");
+    assert!(!tree.contains("tk-003"), "tree:\n{tree}");
+    assert!(!tree.contains("tk-004"), "tree:\n{tree}");
+}

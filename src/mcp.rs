@@ -1,3 +1,5 @@
+#![deny(clippy::print_stdout)]
+
 use crate::store::TaskStore;
 use anyhow::Result;
 use serde_json::{Value, json};

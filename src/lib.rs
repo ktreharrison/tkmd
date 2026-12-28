@@ -1,4 +1,5 @@
 #![allow(clippy::too_many_arguments, clippy::manual_clamp)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 mod analytics;
 mod ansi;
@@ -529,26 +530,306 @@ fn terminal_width() -> usize {
     }
 }
 
-/// Truncate a string to `max_chars` visible characters, adding `…` if truncated.
-/// Also the render-time backstop for issue #20/sourcery-finding-11: every title/owner this
-/// crate prints to a terminal passes through here (directly, or via `color_owner`), so a card
-/// written before this PR, or hand-edited outside `tk`, still can't carry a live control byte
-/// into the terminal — write-time sanitization in `store::mod` only covers tkmd's own writers.
-fn truncate_str(s: &str, max_chars: usize) -> String {
-    let s = &crate::store::sanitize_text(s);
-    if max_chars == 0 {
-        return String::new();
-    }
-    let count = s.chars().count();
-    if count <= max_chars {
-        s.to_string()
-    } else if max_chars == 1 {
-        "…".to_string()
+fn default_actor(actor: Option<String>, store: &TaskStore) -> String {
+    actor.unwrap_or_else(|| {
+        if is_interactive() {
+            store.config.default_owner.clone()
+        } else {
+            "agent".to_string()
+        }
+    })
+}
+
+fn short_id(id: &str) -> &str {
+    id.trim_start_matches("tk-0").trim_start_matches("tk-")
+}
+
+fn task_id_matches(query: &str, card_id: &str) -> bool {
+    if let (Some(q), Some(c)) = (store::normalize_id(query), store::normalize_id(card_id)) {
+        q == c
     } else {
-        let mut out: String = s.chars().take(max_chars - 1).collect();
-        out.push('…');
-        out
+        query.eq_ignore_ascii_case(card_id)
     }
+}
+
+struct InitArgs {
+    obsidian: bool,
+    cli: bool,
+    local: bool,
+    path: Option<String>,
+    owner: Option<String>,
+    editor: Option<String>,
+    base: String,
+    daily: String,
+    force: bool,
+}
+
+fn print_completions(shell: clap_complete::Shell, bin: &str) {
+    let mut cmd = Cli::command();
+    cmd.set_bin_name(bin);
+    let mut buf = Vec::new();
+    clap_complete::generate(shell, &mut cmd, bin, &mut buf);
+    let s = String::from_utf8_lossy(&buf);
+    if bin == "tkmd" && shell == clap_complete::Shell::Zsh {
+        let mut customized = s.replacen("#compdef tkmd", "#compdef tkmd tk", 1);
+        customized = customized.replace(
+            "if [ \"$funcstack[1]\" = \"_tkmd\" ]; then",
+            "_tk() {\n    _tkmd \"$@\"\n}\n\nif [ \"$funcstack[1]\" = \"_tkmd\" ] || [ \"$funcstack[1]\" = \"_tk\" ]; then",
+        );
+        print!("{}", customized);
+        println!("\ncompdef _tkmd tk 2>/dev/null || true");
+    } else {
+        print!("{}", s);
+    }
+}
+
+fn print_banner() {
+    let cyan = "\x1b[38;2;56;189;248m";
+    let coral = "\x1b[38;2;244;63;94m";
+    println!(
+        "\n{}{BOLD}  ████████╗██╗  ██╗{}{BOLD}███╗   ███╗██████╗ {RESET}",
+        cyan, coral
+    );
+    println!(
+        "{}{BOLD}  ╚══██╔══╝██║ ██╔╝{}{BOLD}████╗ ████║██╔══██╗{RESET}",
+        cyan, coral
+    );
+    println!(
+        "{}{BOLD}     ██║   █████═╝ {}{BOLD}██╔████╔██║██║  ██║{RESET}",
+        cyan, coral
+    );
+    println!(
+        "{}{BOLD}     ██║   ██╔═██╗ {}{BOLD}██║╚██╔╝██║██║  ██║{RESET}",
+        cyan, coral
+    );
+    println!(
+        "{}{BOLD}     ██║   ██║ ╚██╗{}{BOLD}██║ ╚═╝ ██║██████╔╝{RESET}",
+        cyan, coral
+    );
+    println!(
+        "{}{BOLD}     ╚═╝   ╚═╝  ╚═╝{}{BOLD}╚═╝     ╚═╝╚═════╝ {RESET}\n",
+        cyan, coral
+    );
+    println!(
+        "  {BOLD}tkmd{RESET} {DIM}v{}{RESET} • {BOLD}{BLUE}Deterministic Program Management Engine & Multi-Agent MCP Server{RESET}",
+        env!("CARGO_PKG_VERSION")
+    );
+    println!(
+        "  {DIM}Zero daemons • 100% local • Mathematical CPM & DSM • Universal Stdio MCP{RESET}"
+    );
+    println!(
+        "  {DIM}Dual Licensed:{RESET} {GREEN}MIT OR Apache-2.0{RESET} • Copyright (c) 2026 Ken Harrison\n"
+    );
+}
+
+fn run_init(args: InitArgs) -> Result<()> {
+    use std::io::{self, Write};
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/ken".to_string());
+    let default_user = std::env::var("USER").unwrap_or_else(|_| "ken".to_string());
+    let detected_vault = store::detect_obsidian_vault();
+    let installed_editors = store::detect_installed_editors();
+    let default_editor = args.editor.clone().unwrap_or_else(store::detect_editor);
+
+    let chosen_mode = if args.local {
+        if args.obsidian { "obsidian" } else { "cli" }
+    } else if args.obsidian {
+        "obsidian"
+    } else if args.cli {
+        "cli"
+    } else if let Some(ref p) = args.path {
+        let expanded = if let Some(stripped) = p.strip_prefix("~/") {
+            format!("{}/{}", home, stripped)
+        } else {
+            p.clone()
+        };
+        if std::path::Path::new(&expanded).join(".obsidian").is_dir() {
+            "obsidian"
+        } else {
+            "cli"
+        }
+    } else {
+        let auto_mode = if detected_vault.is_some() { "1" } else { "2" };
+        println!("\n{BOLD}⚡ tkmd (`tk`) Local Setup Wizard{RESET}");
+        if let Some(ref v) = detected_vault {
+            println!(
+                "  {DIM}Auto-detected `.obsidian` vault:{RESET} {GREEN}{}{RESET}",
+                v.display()
+            );
+        } else {
+            println!(
+                "  {DIM}No `.obsidian` directory found in current path or ~/Documents, defaulting to CLI mode.{RESET}"
+            );
+        }
+        println!(
+            "  {DIM}Auto-detected editors:{RESET}          {AQUA}{}{RESET} (default: {BOLD}{}{RESET})",
+            if installed_editors.is_empty() {
+                "none".to_string()
+            } else {
+                installed_editors.join(", ")
+            },
+            default_editor
+        );
+        println!(
+            "  {GREEN}[1]{RESET} {BOLD}Obsidian 1.14 + CLI (Recommended){RESET}: Kanban `.base` board + Daily Notes + CLI + MCP"
+        );
+        println!(
+            "  {AQUA}[2]{RESET} {BOLD}Standalone CLI Only{RESET}: Plain Markdown cards + Editor ({}) + MCP",
+            default_editor
+        );
+        print!("\nChoose mode [1/2, default: {}]: ", auto_mode);
+        io::stdout().flush()?;
+        let mut input = String::new();
+        io::stdin().read_line(&mut input)?;
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            if auto_mode == "1" { "obsidian" } else { "cli" }
+        } else if trimmed == "2" || trimmed.eq_ignore_ascii_case("cli") {
+            "cli"
+        } else {
+            "obsidian"
+        }
+    };
+
+    let default_path = if args.local {
+        ".".to_string()
+    } else if chosen_mode == "obsidian" {
+        detected_vault
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| format!("{}/Documents", home))
+    } else {
+        format!("{}/.local/share/tkmd", home)
+    };
+
+    let chosen_path = if let Some(p) = args.path {
+        p
+    } else if args.local || args.obsidian || args.cli {
+        default_path
+    } else {
+        print!("Target path [default: {}]: ", default_path);
+        io::stdout().flush()?;
+        let mut input = String::new();
+        io::stdin().read_line(&mut input)?;
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            default_path
+        } else {
+            trimmed.to_string()
+        }
+    };
+
+    let chosen_editor = if let Some(ed) = args.editor {
+        Some(ed)
+    } else if args.local || args.obsidian || args.cli {
+        Some(default_editor)
+    } else {
+        print!(
+            "Preferred editor ({}) [default: {}]: ",
+            installed_editors.join("/"),
+            default_editor
+        );
+        io::stdout().flush()?;
+        let mut input = String::new();
+        io::stdin().read_line(&mut input)?;
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            Some(default_editor)
+        } else {
+            Some(trimmed.to_string())
+        }
+    };
+
+    let chosen_owner = args.owner.unwrap_or(default_user);
+    let (cfg, cfg_path) = TaskStore::init_workspace(
+        chosen_mode,
+        &chosen_path,
+        &chosen_owner,
+        &args.base,
+        &args.daily,
+        chosen_editor,
+        args.local,
+        args.force,
+    )?;
+
+    println!(
+        "\n{GREEN}✅ Initialized tkmd in {BOLD}{}{RESET}{GREEN} mode!{RESET}",
+        cfg.mode
+    );
+    println!("  {DIM}• Config:{RESET}      {}", cfg_path.display());
+    println!(
+        "  {DIM}• Tasks dir:{RESET}   {}/{}",
+        cfg.vault_path, cfg.tasks_dir
+    );
+    println!(
+        "  {DIM}• Editor:{RESET}      {}  {DIM}(used by `tk e <id>`{})",
+        cfg.editor.as_deref().unwrap_or("hx"),
+        if cfg.mode == "cli" { " and `tk o`" } else { "" }
+    );
+    if cfg.mode == "obsidian" {
+        println!(
+            "  {DIM}• Kanban Base:{RESET} {}/{}  {DIM}(open with: tk o){RESET}",
+            cfg.vault_path, cfg.base_file
+        );
+        println!(
+            "  {DIM}• Daily dir:{RESET}   {}/{}",
+            cfg.vault_path, cfg.daily_dir
+        );
+    }
+    println!("\n{BOLD}🤖 AI Agent MCP Registration (Claude / Codex / Gemini / OpenCode):{RESET}");
+    println!(
+        r#"  "mcpServers": {{
+    "tkmd": {{
+      "command": "tkmd",
+      "args": ["mcp"]
+    }}
+  }}"#
+    );
+    println!("\n{BOLD}⚡ Quickstart Cheatsheet (1-Letter Daily Shortcuts):{RESET}");
+    println!(
+        "  {AQUA}tk{RESET}                            Render live task dashboard & review banner"
+    );
+    println!(
+        "  {AQUA}tk a p1 Title +proj due:today{RESET}  Create task (supports p0/p1/p2, @owner, +project, sid:<id>)"
+    );
+    println!("  {AQUA}tk c 1 -o agy{RESET}                  Claim task -> in-progress");
+    println!(
+        "  {AQUA}tk eval 1{RESET}                      Run automated bash verification command"
+    );
+    println!(
+        "  {AQUA}tk r 1 -n \"Ready\"{RESET}              Submit to pending-close (auto-evals + triggers macOS notification)"
+    );
+    println!(
+        "  {AQUA}tk d 1{RESET}                          Sign off and complete task (appends to Daily Note in Obsidian mode)"
+    );
+    println!(
+        "  {AQUA}tk u 1{RESET}                          Resume AI agent session (or `tk u 1 -c` to continue latest in workspace)"
+    );
+    println!(
+        "  {AQUA}tk f [query]{RESET}                    Fuzzy search cards (interactive fzf picker with live bat preview)"
+    );
+    println!(
+        "  {AQUA}tk h [id]{RESET}                       View audit event history & elapsed transition deltas"
+    );
+    println!(
+        "  {AQUA}tk st{RESET}                           Flow telemetry, agent/human breakdown & bottleneck insights"
+    );
+    println!(
+        "  {AQUA}tk e 1{RESET}                          Edit task card markdown directly in {}",
+        cfg.editor.as_deref().unwrap_or("hx")
+    );
+    if cfg.mode == "obsidian" {
+        println!(
+            "  {AQUA}tk o [id]{RESET}                      Open Kanban board (or card) in Obsidian"
+        );
+    } else {
+        println!(
+            "  {AQUA}tk o [id]{RESET}                      Open tasks directory in {}",
+            cfg.editor.as_deref().unwrap_or("hx")
+        );
+    }
+    println!(
+        "  {AQUA}tk w{RESET}                            Live dashboard auto-refresh (watches pane resize & task changes)"
+    );
+    Ok(())
 }
 
 /// Split a stored resume command into a binary plus its arguments, honoring `'...'`/`"..."`
@@ -643,7 +924,7 @@ fn color_priority_compact(pri: &str) -> String {
         "P0" => format!("{BOLD}{RED}P0{RESET}"),
         "P1" => format!("{BOLD}{ORANGE}P1{RESET}"),
         "P2" => format!("{BOLD}{BLUE}P2{RESET}"),
-        _ => format!("{DIM}{:<2}{RESET}", truncate_str(pri, 2)),
+        _ => format!("{DIM}{:<2}{RESET}", analytics::truncate_vis(pri, 2)),
     }
 }
 
@@ -676,8 +957,7 @@ fn color_owner(owner: &str, width: usize) -> String {
     if owner.is_empty() {
         return format!("{DIM}{:<width$}{RESET}", "—", width = width);
     }
-    let truncated = truncate_str(owner, width.saturating_sub(1));
-    let padded = format!("@{:<w$}", truncated, w = width.saturating_sub(1));
+    let padded = format!("@{}", analytics::pad_vis(owner, width.saturating_sub(1)));
     if model::is_human(owner) {
         format!("{BOLD}{GREEN}{}{RESET}", padded)
     } else {
@@ -686,25 +966,22 @@ fn color_owner(owner: &str, width: usize) -> String {
 }
 
 fn format_title_cell(title: &str, proj: Option<&str>, col_width: usize) -> String {
-    let proj_raw = proj.unwrap_or("");
+    let proj_raw = proj.map(crate::store::sanitize_text).unwrap_or_default();
     let proj_len = if proj_raw.is_empty() {
         0
     } else {
-        proj_raw.chars().count() + 1
+        analytics::display_width(&proj_raw) + 1
     };
 
-    // Show right-aligned [[project]] badge when at least 22 chars remain for the title itself
+    // Show right-aligned [[project]] badge when at least 22 cols remain for the title itself
     if !proj_raw.is_empty() && col_width >= proj_len + 22 {
         let max_title = col_width - proj_len;
-        let t = truncate_str(title, max_title);
-        let vis = t.chars().count() + proj_len;
+        let t = analytics::truncate_vis(title, max_title);
+        let vis = analytics::display_width(&t) + proj_len;
         let pad = " ".repeat(col_width.saturating_sub(vis));
         format!("{t}{pad} {AQUA}{proj_raw}{RESET}")
     } else {
-        let t = truncate_str(title, col_width);
-        let vis = t.chars().count();
-        let pad = " ".repeat(col_width.saturating_sub(vis));
-        format!("{t}{pad}")
+        analytics::pad_vis(title, col_width)
     }
 }
 
@@ -857,11 +1134,7 @@ fn print_dashboard_table(store: &TaskStore, cards: &[TaskCard]) {
         }
 
         for c in &pending_review {
-            let short_id = c
-                .meta
-                .id
-                .trim_start_matches("tk-0")
-                .trim_start_matches("tk-");
+            let short_id = short_id(&c.meta.id);
             let ev = c.meta.eval_status.as_deref().unwrap_or("no-eval");
             let scope_tag = if is_all {
                 match c.scope {
@@ -906,7 +1179,7 @@ fn print_dashboard_table(store: &TaskStore, cards: &[TaskCard]) {
                     + stale_vis_len
                     + ev_label.chars().count().saturating_sub(6);
                 let max_t = term_w.saturating_sub(overhead).max(10);
-                let t = truncate_str(&c.meta.title, max_t);
+                let t = analytics::truncate_vis(&c.meta.title, max_t);
                 println!(
                     "  {BOLD}{:<6}{RESET} {} {} {DIM}[eval: {}]{RESET}{} {}{}{} {DIM}-> tk d {}{RESET}",
                     c.meta.id,
@@ -929,7 +1202,7 @@ fn print_dashboard_table(store: &TaskStore, cards: &[TaskCard]) {
                 };
                 let overhead = 32 + scope_tag_len + stale_vis_len;
                 let max_t = term_w.saturating_sub(overhead).max(12);
-                let t = truncate_str(&c.meta.title, max_t);
+                let t = analytics::truncate_vis(&c.meta.title, max_t);
                 println!(
                     "  {BOLD}{:<6}{RESET} {} {DIM}[{}]{RESET}{} {}{} {DIM}-> tk d {}{RESET}",
                     c.meta.id,
@@ -942,7 +1215,7 @@ fn print_dashboard_table(store: &TaskStore, cards: &[TaskCard]) {
                 );
                 if let Some(cmd) = c.meta.resume_command() {
                     let max_cmd_w = term_w.saturating_sub(18).max(15);
-                    let truncated_cmd = truncate_str(&cmd, max_cmd_w);
+                    let truncated_cmd = analytics::truncate_vis(&cmd, max_cmd_w);
                     println!("         {DIM}↳ session:{RESET} {AQUA}{truncated_cmd}{RESET}");
                 }
             }
@@ -1215,11 +1488,7 @@ fn print_review_dashboard(store: &TaskStore) -> Result<()> {
 }
 
 fn print_review_card_summary(store: &TaskStore, c: &TaskCard) {
-    let short_id = c
-        .meta
-        .id
-        .trim_start_matches("tk-0")
-        .trim_start_matches("tk-");
+    let short_id = short_id(&c.meta.id);
     let ev = c.meta.eval_status.as_deref().unwrap_or("no-eval");
     let ev_colored = match ev {
         "passed" => format!("{GREEN}eval: passed{RESET}"),
@@ -1310,34 +1579,42 @@ pub fn run() -> Result<()> {
     ansi::init_for_stdout();
     let cli = Cli::parse();
 
-    if let Some(Commands::Completions { shell, ref bin }) = cli.command {
-        let mut cmd = Cli::command();
-        cmd.set_bin_name(bin);
-        let mut buf = Vec::new();
-        clap_complete::generate(shell, &mut cmd, bin, &mut buf);
-        let s = String::from_utf8_lossy(&buf);
-        if bin == "tkmd" && shell == clap_complete::Shell::Zsh {
-            let mut customized = s.replacen("#compdef tkmd", "#compdef tkmd tk", 1);
-            customized = customized.replace(
-                "if [ \"$funcstack[1]\" = \"_tkmd\" ]; then",
-                "_tk() {\n    _tkmd \"$@\"\n}\n\nif [ \"$funcstack[1]\" = \"_tkmd\" ] || [ \"$funcstack[1]\" = \"_tk\" ]; then",
-            );
-            print!("{}", customized);
-            println!("\ncompdef _tkmd tk 2>/dev/null || true");
-        } else {
-            print!("{}", s);
+    let scope_sel = cli.scope();
+    match cli.command {
+        Some(Commands::Completions { shell, ref bin }) => {
+            print_completions(shell, bin);
+            return Ok(());
         }
-        return Ok(());
+        Some(Commands::Banner) => {
+            print_banner();
+            return Ok(());
+        }
+        Some(Commands::Init {
+            obsidian,
+            cli,
+            local,
+            path,
+            owner,
+            editor,
+            base,
+            daily,
+            force,
+        }) => {
+            return run_init(InitArgs {
+                obsidian,
+                cli,
+                local,
+                path,
+                owner,
+                editor,
+                base,
+                daily,
+                force,
+            });
+        }
+        _ => {}
     }
 
-    // Snapshot this before `load_with_scope` below, which creates a default global config as
-    // a side effect when none exists yet. `Commands::Init`'s overwrite check needs to know
-    // whether a config genuinely pre-existed, not whether this run's own eager load just
-    // created one (Sourcery, PR #41): checking after that load would see the fresh default
-    // and refuse first-time global `tk init` unconditionally.
-    let global_cfg_existed_before_run = TaskStore::config_file_path().is_file();
-
-    let scope_sel = cli.scope();
     let store = TaskStore::load_with_scope(scope_sel)?;
 
     match cli.command.unwrap_or(Commands::Ls {
@@ -1654,13 +1931,7 @@ pub fn run() -> Result<()> {
             json,
         } => {
             if !ids.is_empty() {
-                let actor = actor.unwrap_or_else(|| {
-                    if is_interactive() {
-                        store.config.default_owner.clone()
-                    } else {
-                        "agent".to_string()
-                    }
-                });
+                let actor = default_actor(actor, &store);
                 if json {
                     for task_id in &ids {
                         store.find_task(task_id)?;
@@ -1776,13 +2047,7 @@ pub fn run() -> Result<()> {
             actor,
             session,
         } => {
-            let actor = actor.unwrap_or_else(|| {
-                if is_interactive() {
-                    store.config.default_owner.clone()
-                } else {
-                    "agent".to_string()
-                }
-            });
+            let actor = default_actor(actor, &store);
             let card = store.add_note(&id, &actor, &text.join(" "), session.as_deref())?;
             println!(
                 "{GREEN}📝 Noted{RESET} on {BOLD}{}{RESET} by `{}`: {}",
@@ -1797,13 +2062,7 @@ pub fn run() -> Result<()> {
             uncheck,
             actor,
         } => {
-            let actor = actor.unwrap_or_else(|| {
-                if is_interactive() {
-                    store.config.default_owner.clone()
-                } else {
-                    "agent".to_string()
-                }
-            });
+            let actor = default_actor(actor, &store);
             let checked = !uncheck;
             let card = store.set_dod_item_checked(&id, index, checked, &actor)?;
             let mark = if checked { "[x]" } else { "[ ]" };
@@ -1882,230 +2141,7 @@ pub fn run() -> Result<()> {
                 );
             }
         }
-        Commands::Init {
-            obsidian,
-            cli,
-            local,
-            path,
-            owner,
-            editor,
-            base,
-            daily,
-            force,
-        } => {
-            use std::io::{self, Write};
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/ken".to_string());
-            let default_user = std::env::var("USER").unwrap_or_else(|_| "ken".to_string());
-            let detected_vault = store::detect_obsidian_vault();
-            let installed_editors = store::detect_installed_editors();
-            let default_editor = editor.clone().unwrap_or_else(store::detect_editor);
-
-            let chosen_mode = if local {
-                if obsidian { "obsidian" } else { "cli" }
-            } else if obsidian {
-                "obsidian"
-            } else if cli {
-                "cli"
-            } else if let Some(ref p) = path {
-                // If user passed --path without --obsidian/--cli, inspect `.obsidian` inside that path!
-                let expanded = if let Some(stripped) = p.strip_prefix("~/") {
-                    format!("{}/{}", home, stripped)
-                } else {
-                    p.clone()
-                };
-                if std::path::Path::new(&expanded).join(".obsidian").is_dir() {
-                    "obsidian"
-                } else {
-                    "cli"
-                }
-            } else {
-                let auto_mode = if detected_vault.is_some() { "1" } else { "2" };
-                println!("\n{BOLD}⚡ tkmd (`tk`) Local Setup Wizard{RESET}");
-                if let Some(ref v) = detected_vault {
-                    println!(
-                        "  {DIM}Auto-detected `.obsidian` vault:{RESET} {GREEN}{}{RESET}",
-                        v.display()
-                    );
-                } else {
-                    println!(
-                        "  {DIM}No `.obsidian` directory found in current path or ~/Documents — defaulting to CLI mode.{RESET}"
-                    );
-                }
-                println!(
-                    "  {DIM}Auto-detected editors:{RESET}          {AQUA}{}{RESET} (default: {BOLD}{}{RESET})",
-                    if installed_editors.is_empty() {
-                        "none".to_string()
-                    } else {
-                        installed_editors.join(", ")
-                    },
-                    default_editor
-                );
-                println!(
-                    "  {GREEN}[1]{RESET} {BOLD}Obsidian 1.14 + CLI (Recommended){RESET} — Kanban `.base` board + Daily Notes + CLI + MCP"
-                );
-                println!(
-                    "  {AQUA}[2]{RESET} {BOLD}Standalone CLI Only{RESET}               — Plain Markdown cards + Editor ({}) + MCP",
-                    default_editor
-                );
-                print!("\nChoose mode [1/2, default: {}]: ", auto_mode);
-                io::stdout().flush()?;
-                let mut input = String::new();
-                io::stdin().read_line(&mut input)?;
-                let trimmed = input.trim();
-                if trimmed.is_empty() {
-                    if auto_mode == "1" { "obsidian" } else { "cli" }
-                } else if trimmed == "2" || trimmed.eq_ignore_ascii_case("cli") {
-                    "cli"
-                } else {
-                    "obsidian"
-                }
-            };
-
-            let default_path = if local {
-                ".".to_string()
-            } else if chosen_mode == "obsidian" {
-                detected_vault
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_else(|| format!("{}/Documents", home))
-            } else {
-                format!("{}/.local/share/tkmd", home)
-            };
-
-            let chosen_path = if let Some(p) = path {
-                p
-            } else if local || obsidian || cli {
-                default_path
-            } else {
-                print!("Target path [default: {}]: ", default_path);
-                io::stdout().flush()?;
-                let mut input = String::new();
-                io::stdin().read_line(&mut input)?;
-                let trimmed = input.trim();
-                if trimmed.is_empty() {
-                    default_path
-                } else {
-                    trimmed.to_string()
-                }
-            };
-
-            let chosen_editor = if let Some(ed) = editor {
-                Some(ed)
-            } else if local || obsidian || cli {
-                Some(default_editor)
-            } else {
-                print!(
-                    "Preferred editor ({}) [default: {}]: ",
-                    installed_editors.join("/"),
-                    default_editor
-                );
-                io::stdout().flush()?;
-                let mut input = String::new();
-                io::stdin().read_line(&mut input)?;
-                let trimmed = input.trim();
-                if trimmed.is_empty() {
-                    Some(default_editor)
-                } else {
-                    Some(trimmed.to_string())
-                }
-            };
-
-            let chosen_owner = owner.unwrap_or(default_user);
-            // Global mode's overwrite check must judge against what existed before THIS run
-            // started, not the default config the eager load above may have just created.
-            let effective_force = force || (!local && !global_cfg_existed_before_run);
-            let (cfg, cfg_path) = TaskStore::init_workspace(
-                chosen_mode,
-                &chosen_path,
-                &chosen_owner,
-                &base,
-                &daily,
-                chosen_editor,
-                local,
-                effective_force,
-            )?;
-
-            println!(
-                "\n{GREEN}✅ Initialized tkmd in {BOLD}{}{RESET}{GREEN} mode!{RESET}",
-                cfg.mode
-            );
-            println!("  {DIM}• Config:{RESET}      {}", cfg_path.display());
-            println!(
-                "  {DIM}• Tasks dir:{RESET}   {}/{}",
-                cfg.vault_path, cfg.tasks_dir
-            );
-            println!(
-                "  {DIM}• Editor:{RESET}      {}  {DIM}(used by `tk e <id>`{})",
-                cfg.editor.as_deref().unwrap_or("hx"),
-                if cfg.mode == "cli" { " and `tk o`" } else { "" }
-            );
-            if cfg.mode == "obsidian" {
-                println!(
-                    "  {DIM}• Kanban Base:{RESET} {}/{}  {DIM}(open with: tk o){RESET}",
-                    cfg.vault_path, cfg.base_file
-                );
-                println!(
-                    "  {DIM}• Daily dir:{RESET}   {}/{}",
-                    cfg.vault_path, cfg.daily_dir
-                );
-            }
-            println!(
-                "\n{BOLD}🤖 AI Agent MCP Registration (Claude / Codex / Gemini / OpenCode):{RESET}"
-            );
-            println!(
-                r#"  "mcpServers": {{
-    "tkmd": {{
-      "command": "tkmd",
-      "args": ["mcp"]
-    }}
-  }}"#
-            );
-            println!("\n{BOLD}⚡ Quickstart Cheatsheet (1-Letter Daily Shortcuts):{RESET}");
-            println!(
-                "  {AQUA}tk{RESET}                            Render live task dashboard & review banner"
-            );
-            println!(
-                "  {AQUA}tk a p1 Title +proj due:today{RESET}  Create task (supports p0/p1/p2, @owner, +project, sid:<id>)"
-            );
-            println!("  {AQUA}tk c 1 -o agy{RESET}                  Claim task -> in-progress");
-            println!(
-                "  {AQUA}tk eval 1{RESET}                      Run automated bash verification command"
-            );
-            println!(
-                "  {AQUA}tk r 1 -n \"Ready\"{RESET}              Submit to pending-close (auto-evals + triggers macOS notification)"
-            );
-            println!(
-                "  {AQUA}tk d 1{RESET}                          Sign off and complete task (appends to Daily Note in Obsidian mode)"
-            );
-            println!(
-                "  {AQUA}tk u 1{RESET}                          Resume AI agent session (or `tk u 1 -c` to continue latest in workspace)"
-            );
-            println!(
-                "  {AQUA}tk f [query]{RESET}                    Fuzzy search cards (interactive fzf picker with live bat preview)"
-            );
-            println!(
-                "  {AQUA}tk h [id]{RESET}                       View audit event history & elapsed transition deltas"
-            );
-            println!(
-                "  {AQUA}tk st{RESET}                           Flow telemetry, agent/human breakdown & bottleneck insights"
-            );
-            println!(
-                "  {AQUA}tk e 1{RESET}                          Edit task card markdown directly in {}",
-                cfg.editor.as_deref().unwrap_or("hx")
-            );
-            if cfg.mode == "obsidian" {
-                println!(
-                    "  {AQUA}tk o [id]{RESET}                      Open Kanban board (or card) in Obsidian"
-                );
-            } else {
-                println!(
-                    "  {AQUA}tk o [id]{RESET}                      Open tasks directory in {}",
-                    cfg.editor.as_deref().unwrap_or("hx")
-                );
-            }
-            println!(
-                "  {AQUA}tk w{RESET}                            Live dashboard auto-refresh (watches pane resize & task changes)"
-            );
-        }
+        Commands::Init { .. } | Commands::Banner | Commands::Completions { .. } => unreachable!(),
         Commands::Watch => {
             use std::io::{self, Write};
             use std::time::Duration;
@@ -2258,191 +2294,186 @@ pub fn run() -> Result<()> {
 
                     if analysis.schedule.is_empty() {
                         println!("  {DIM}No tasks recorded.{RESET}\n");
-                    } else if term_w >= 105 {
-                        // TIER 1: Full 11-column table for wide displays (>= 105 cols)
-                        let title_w = term_w.saturating_sub(84).max(16);
-                        let table_w = 82 + title_w;
-                        let div_line = "─".repeat(table_w);
-
-                        println!(
-                            "  {BOLD_WHITE}{:<8} {:>5}  {:>5}  {:>5}  {:>5}  {:>5}  {:>6}  {:<21} {:<10} {:<10} Title{RESET}",
-                            "ID",
-                            "Dur",
-                            "ES",
-                            "EF",
-                            "LS",
-                            "LF",
-                            "Buffer",
-                            "Condition",
-                            "Owner",
-                            "Status"
-                        );
-                        println!("  {div_line}");
-
-                        for t in &analysis.schedule {
-                            let cond_text = if t.is_critical {
-                                "CRITICAL (0s buffer)"
-                            } else {
-                                &format!("Float ({} buf)", t.buffer_display)
-                            };
-
-                            let cond_colored = if t.is_critical {
-                                format!("{BOLD}{RED}{:<21}{RESET}", cond_text)
-                            } else {
-                                format!("{DIM}{:<21}{RESET}", cond_text)
-                            };
-
-                            let owner_fmt = format!("@{}", crate::store::sanitize_text(&t.owner));
-                            let title_fmt = truncate_str(&t.title, title_w);
-                            let es_str = crate::analytics::format_duration_concise(t.early_start);
-                            let ef_str = crate::analytics::format_duration_concise(t.early_finish);
-                            let ls_str = crate::analytics::format_duration_concise(t.late_start);
-                            let lf_str = crate::analytics::format_duration_concise(t.late_finish);
-
-                            println!(
-                                "  {:<8} {:>5}  {:>5}  {:>5}  {:>5}  {:>5}  {:>6}  {} {:<10} {:<10} {}",
-                                t.id,
-                                t.duration_display,
-                                es_str,
-                                ef_str,
-                                ls_str,
-                                lf_str,
-                                t.buffer_display,
-                                cond_colored,
-                                owner_fmt,
-                                t.status,
-                                title_fmt
-                            );
-                        }
-                        println!("  {div_line}");
-                        println!(
-                            "\n  {BOLD}Project Duration:{RESET} {}",
-                            analysis.project_duration_display
-                        );
-                        if !analysis.critical_path.is_empty() {
-                            println!(
-                                "  {BOLD}Critical Path:{RESET}    {BOLD}{RED}{}{RESET}",
-                                crate::analytics::format_critical_path(
-                                    &analysis.critical_path,
-                                    &analysis.schedule
-                                )
-                            );
-                        }
-                        let crit_count = analysis.schedule.iter().filter(|t| t.is_critical).count();
-                        println!(
-                            "  {BOLD}Summary:{RESET}          {} of {} tasks on critical path (zero buffer).\n",
-                            crit_count,
-                            analysis.schedule.len()
-                        );
-                    } else if term_w >= 70 {
-                        // TIER 2: Split-screen / Medium table (70..104 cols, ideal for 80-col panes)
-                        let title_w = term_w.saturating_sub(48).max(12);
-                        let table_w = 46 + title_w;
-                        let div_line = "─".repeat(table_w);
-
-                        println!(
-                            "  {BOLD_WHITE}{:<7} {:<5} {:<5} {:<5} {:<6} {:<10} {:<8} Title{RESET}",
-                            "ID", "Dur", "ES", "EF", "Buffer", "Condition", "Owner"
-                        );
-                        println!("  {div_line}");
-
-                        for t in &analysis.schedule {
-                            let cond_text = if t.is_critical {
-                                "CRITICAL"
-                            } else {
-                                &format!("Float {}", t.buffer_display)
-                            };
-
-                            let cond_colored = if t.is_critical {
-                                format!("{BOLD}{RED}{:<10}{RESET}", cond_text)
-                            } else {
-                                format!("{DIM}{:<10}{RESET}", cond_text)
-                            };
-
-                            let owner_fmt = format!("@{}", truncate_str(&t.owner, 7));
-                            let title_fmt = truncate_str(&t.title, title_w);
-                            let es_str = crate::analytics::format_duration_concise(t.early_start);
-                            let ef_str = crate::analytics::format_duration_concise(t.early_finish);
-
-                            println!(
-                                "  {:<7} {:<5} {:<5} {:<5} {:<6} {} {:<8} {}",
-                                t.id,
-                                t.duration_display,
-                                es_str,
-                                ef_str,
-                                t.buffer_display,
-                                cond_colored,
-                                owner_fmt,
-                                title_fmt
-                            );
-                        }
-                        println!("  {div_line}");
-                        println!(
-                            "\n  {BOLD}Project Duration:{RESET} {}",
-                            analysis.project_duration_display
-                        );
-                        if !analysis.critical_path.is_empty() {
-                            println!(
-                                "  {BOLD}Critical Path:{RESET}    {BOLD}{RED}{}{RESET}",
-                                crate::analytics::format_critical_path(
-                                    &analysis.critical_path,
-                                    &analysis.schedule
-                                )
-                            );
-                        }
-                        let crit_count = analysis.schedule.iter().filter(|t| t.is_critical).count();
-                        println!(
-                            "  {BOLD}Summary:{RESET}          {} of {} tasks on critical path (zero buffer).\n",
-                            crit_count,
-                            analysis.schedule.len()
-                        );
                     } else {
-                        // TIER 3: Ultra-narrow table (< 70 cols)
-                        let title_w = term_w.saturating_sub(26).max(8);
-                        let table_w = 24 + title_w;
-                        let div_line = "─".repeat(table_w);
-
-                        println!(
-                            "  {BOLD_WHITE}{:<7} {:<4} {:<4} {:<4} {:<5} Title{RESET}",
-                            "ID", "ES", "EF", "Buf", "Cond"
-                        );
-                        println!("  {div_line}");
-
-                        for t in &analysis.schedule {
-                            let cond_colored = if t.is_critical {
-                                format!("{BOLD}{RED}{:<5}{RESET}", "CRIT")
-                            } else {
-                                format!("{DIM}+{:<4}{RESET}", t.buffer_display)
-                            };
-                            let title_fmt = truncate_str(&t.title, title_w);
-                            let es_str = crate::analytics::format_duration_concise(t.early_start);
-                            let ef_str = crate::analytics::format_duration_concise(t.early_finish);
+                        if term_w >= 105 {
+                            // TIER 1: Full 11-column table for wide displays (>= 105 cols)
+                            let title_w = term_w.saturating_sub(84).max(16);
+                            let table_w = 82 + title_w;
+                            let div_line = "─".repeat(table_w);
 
                             println!(
-                                "  {:<7} {:<4} {:<4} {:<4} {} {}",
-                                t.id, es_str, ef_str, t.buffer_display, cond_colored, title_fmt
+                                "  {BOLD_WHITE}{:<8} {:>5}  {:>5}  {:>5}  {:>5}  {:>5}  {:>6}  {:<21} {:<10} {:<10} Title{RESET}",
+                                "ID",
+                                "Dur",
+                                "ES",
+                                "EF",
+                                "LS",
+                                "LF",
+                                "Buffer",
+                                "Condition",
+                                "Owner",
+                                "Status"
                             );
-                        }
-                        println!("  {div_line}");
-                        println!(
-                            "\n  {BOLD}Duration:{RESET} {}",
-                            analysis.project_duration_display
-                        );
-                        if !analysis.critical_path.is_empty() {
+                            println!("  {div_line}");
+
+                            for t in &analysis.schedule {
+                                let cond_text = if t.is_critical {
+                                    "CRITICAL (0s buffer)"
+                                } else {
+                                    &format!("Float ({} buf)", t.buffer_display)
+                                };
+
+                                let cond_colored = if t.is_critical {
+                                    format!("{BOLD}{RED}{:<21}{RESET}", cond_text)
+                                } else {
+                                    format!("{DIM}{:<21}{RESET}", cond_text)
+                                };
+
+                                let owner_fmt =
+                                    format!("@{}", crate::store::sanitize_text(&t.owner));
+                                let title_fmt = analytics::truncate_vis(&t.title, title_w);
+                                let es_str =
+                                    crate::analytics::format_duration_concise(t.early_start);
+                                let ef_str =
+                                    crate::analytics::format_duration_concise(t.early_finish);
+                                let ls_str =
+                                    crate::analytics::format_duration_concise(t.late_start);
+                                let lf_str =
+                                    crate::analytics::format_duration_concise(t.late_finish);
+
+                                println!(
+                                    "  {:<8} {:>5}  {:>5}  {:>5}  {:>5}  {:>5}  {:>6}  {} {:<10} {:<10} {}",
+                                    t.id,
+                                    t.duration_display,
+                                    es_str,
+                                    ef_str,
+                                    ls_str,
+                                    lf_str,
+                                    t.buffer_display,
+                                    cond_colored,
+                                    owner_fmt,
+                                    t.status,
+                                    title_fmt
+                                );
+                            }
+                            println!("  {div_line}");
+                        } else if term_w >= 70 {
+                            // TIER 2: Split-screen / Medium table (70..104 cols, ideal for 80-col panes)
+                            let title_w = term_w.saturating_sub(48).max(12);
+                            let table_w = 46 + title_w;
+                            let div_line = "─".repeat(table_w);
+
                             println!(
-                                "  {BOLD}Path:{RESET}     {BOLD}{RED}{}{RESET}",
-                                crate::analytics::format_critical_path(
-                                    &analysis.critical_path,
-                                    &analysis.schedule
-                                )
+                                "  {BOLD_WHITE}{:<7} {:<5} {:<5} {:<5} {:<6} {:<10} {:<8} Title{RESET}",
+                                "ID", "Dur", "ES", "EF", "Buffer", "Condition", "Owner"
                             );
+                            println!("  {div_line}");
+
+                            for t in &analysis.schedule {
+                                let cond_text = if t.is_critical {
+                                    "CRITICAL"
+                                } else {
+                                    &format!("Float {}", t.buffer_display)
+                                };
+
+                                let cond_colored = if t.is_critical {
+                                    format!("{BOLD}{RED}{:<10}{RESET}", cond_text)
+                                } else {
+                                    format!("{DIM}{:<10}{RESET}", cond_text)
+                                };
+
+                                let owner_fmt = format!("@{}", analytics::pad_vis(&t.owner, 7));
+                                let title_fmt = analytics::truncate_vis(&t.title, title_w);
+                                let es_str =
+                                    crate::analytics::format_duration_concise(t.early_start);
+                                let ef_str =
+                                    crate::analytics::format_duration_concise(t.early_finish);
+
+                                println!(
+                                    "  {:<7} {:<5} {:<5} {:<5} {:<6} {} {} {}",
+                                    t.id,
+                                    t.duration_display,
+                                    es_str,
+                                    ef_str,
+                                    t.buffer_display,
+                                    cond_colored,
+                                    owner_fmt,
+                                    title_fmt
+                                );
+                            }
+                            println!("  {div_line}");
+                        } else {
+                            // TIER 3: Ultra-narrow table (< 70 cols)
+                            let title_w = term_w.saturating_sub(26).max(8);
+                            let table_w = 24 + title_w;
+                            let div_line = "─".repeat(table_w);
+
+                            println!(
+                                "  {BOLD_WHITE}{:<7} {:<4} {:<4} {:<4} {:<5} Title{RESET}",
+                                "ID", "ES", "EF", "Buf", "Cond"
+                            );
+                            println!("  {div_line}");
+
+                            for t in &analysis.schedule {
+                                let cond_colored = if t.is_critical {
+                                    format!("{BOLD}{RED}{:<5}{RESET}", "CRIT")
+                                } else {
+                                    format!("{DIM}+{:<4}{RESET}", t.buffer_display)
+                                };
+                                let title_fmt = analytics::truncate_vis(&t.title, title_w);
+                                let es_str =
+                                    crate::analytics::format_duration_concise(t.early_start);
+                                let ef_str =
+                                    crate::analytics::format_duration_concise(t.early_finish);
+
+                                println!(
+                                    "  {:<7} {:<4} {:<4} {:<4} {} {}",
+                                    t.id, es_str, ef_str, t.buffer_display, cond_colored, title_fmt
+                                );
+                            }
+                            println!("  {div_line}");
                         }
+
                         let crit_count = analysis.schedule.iter().filter(|t| t.is_critical).count();
-                        println!(
-                            "  {BOLD}Summary:{RESET}  {}/{} critical\n",
-                            crit_count,
-                            analysis.schedule.len()
-                        );
+                        if term_w >= 70 {
+                            println!(
+                                "\n  {BOLD}Project Duration:{RESET} {}",
+                                analysis.project_duration_display
+                            );
+                            if !analysis.critical_path.is_empty() {
+                                println!(
+                                    "  {BOLD}Critical Path:{RESET}    {BOLD}{RED}{}{RESET}",
+                                    crate::analytics::format_critical_path(
+                                        &analysis.critical_path,
+                                        &analysis.schedule
+                                    )
+                                );
+                            }
+                            println!(
+                                "  {BOLD}Summary:{RESET}          {} of {} tasks on critical path (zero buffer).\n",
+                                crit_count,
+                                analysis.schedule.len()
+                            );
+                        } else {
+                            println!(
+                                "\n  {BOLD}Duration:{RESET} {}",
+                                analysis.project_duration_display
+                            );
+                            if !analysis.critical_path.is_empty() {
+                                println!(
+                                    "  {BOLD}Path:{RESET}     {BOLD}{RED}{}{RESET}",
+                                    crate::analytics::format_critical_path(
+                                        &analysis.critical_path,
+                                        &analysis.schedule
+                                    )
+                                );
+                            }
+                            println!(
+                                "  {BOLD}Summary:{RESET}  {}/{} critical\n",
+                                crit_count,
+                                analysis.schedule.len()
+                            );
+                        }
                     }
 
                     if is_short {
@@ -2509,7 +2540,8 @@ pub fn run() -> Result<()> {
                                 print!("   ");
                             }
                         }
-                        let truncated_title = truncate_str(&row_card.meta.title, dsm_title_w);
+                        let truncated_title =
+                            analytics::truncate_vis(&row_card.meta.title, dsm_title_w);
                         println!("  {} ({})", truncated_title, row_card.meta.status.as_str());
                     }
                     println!("  {dsm_div}");
@@ -3040,45 +3072,6 @@ pub fn run() -> Result<()> {
         Commands::Mcp => {
             mcp::run_mcp_server(&store)?;
         }
-        Commands::Banner => {
-            let cyan = "\x1b[38;2;56;189;248m";
-            let coral = "\x1b[38;2;244;63;94m";
-            println!(
-                "\n{}{BOLD}  ████████╗██╗  ██╗{}{BOLD}███╗   ███╗██████╗ {RESET}",
-                cyan, coral
-            );
-            println!(
-                "{}{BOLD}  ╚══██╔══╝██║ ██╔╝{}{BOLD}████╗ ████║██╔══██╗{RESET}",
-                cyan, coral
-            );
-            println!(
-                "{}{BOLD}     ██║   █████═╝ {}{BOLD}██╔████╔██║██║  ██║{RESET}",
-                cyan, coral
-            );
-            println!(
-                "{}{BOLD}     ██║   ██╔═██╗ {}{BOLD}██║╚██╔╝██║██║  ██║{RESET}",
-                cyan, coral
-            );
-            println!(
-                "{}{BOLD}     ██║   ██║ ╚██╗{}{BOLD}██║ ╚═╝ ██║██████╔╝{RESET}",
-                cyan, coral
-            );
-            println!(
-                "{}{BOLD}     ╚═╝   ╚═╝  ╚═╝{}{BOLD}╚═╝     ╚═╝╚═════╝ {RESET}\n",
-                cyan, coral
-            );
-            println!(
-                "  {BOLD}tkmd{RESET} {DIM}v{}{RESET} • {BOLD}{BLUE}Deterministic Program Management Engine & Multi-Agent MCP Server{RESET}",
-                env!("CARGO_PKG_VERSION")
-            );
-            println!(
-                "  {DIM}Zero daemons • 100% local • Mathematical CPM & DSM • Universal Stdio MCP{RESET}"
-            );
-            println!(
-                "  {DIM}Dual Licensed:{RESET} {GREEN}MIT OR Apache-2.0{RESET} • Copyright (c) 2026 Ken Harrison\n"
-            );
-        }
-        Commands::Completions { .. } => unreachable!(),
     }
 
     Ok(())
@@ -3099,12 +3092,10 @@ fn render_dependency_tree(
         {
             continue;
         }
-        if let Some(tid) = target_id {
-            let clean_tid = tid.trim_start_matches("tk-").trim_start_matches('0');
-            let clean_cid = c.meta.id.trim_start_matches("tk-").trim_start_matches('0');
-            if clean_tid != clean_cid && tid != c.meta.id {
-                continue;
-            }
+        if let Some(tid) = target_id
+            && !task_id_matches(tid, &c.meta.id)
+        {
+            continue;
         }
         if !c.meta.blocked_by.is_empty() {
             has_deps = true;
@@ -3626,6 +3617,36 @@ mod tests {
     }
 
     #[test]
+    fn test_wide_text_padding_uses_display_width() {
+        let strip_ansi = |s: &str| {
+            let mut out = String::new();
+            let mut chars = s.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == '\x1b' && chars.peek() == Some(&'[') {
+                    chars.next();
+                    for nc in chars.by_ref() {
+                        if nc.is_ascii_alphabetic() {
+                            break;
+                        }
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            out
+        };
+
+        let title_plain = strip_ansi(&format_title_cell("日本語タイトル", None, 20));
+        assert_eq!(analytics::display_width(&title_plain), 20);
+
+        let proj_plain = strip_ansi(&format_title_cell("日本語タイトル", Some("[[案件]]"), 36));
+        assert_eq!(analytics::display_width(&proj_plain), 36);
+
+        let owner_plain = strip_ansi(&color_owner("太郎", 9));
+        assert_eq!(analytics::display_width(&owner_plain), 9);
+    }
+
+    #[test]
     fn test_cli_parse_completions_command() {
         let cli_comp = Cli::try_parse_from(["tkmd", "completions", "zsh"]).unwrap();
         match cli_comp.command {
@@ -3725,5 +3746,14 @@ mod tests {
             }
             other => panic!("Expected Dod, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_task_id_matches_case_insensitive_and_normalized() {
+        assert!(task_id_matches("tk-001", "tk-001"));
+        assert!(task_id_matches("TK-001", "tk-001"));
+        assert!(task_id_matches("1", "tk-001"));
+        assert!(task_id_matches("tk-7", "tk-007"));
+        assert!(!task_id_matches("2", "tk-001"));
     }
 }
