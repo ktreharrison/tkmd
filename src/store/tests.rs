@@ -1646,6 +1646,47 @@ fn test_closing_a_peer_task_cascades_in_the_peer_store() {
     let _ = fs::remove_dir_all(&ltmp);
 }
 
+#[test]
+fn test_add_note_on_peer_card_logs_in_peer_store() {
+    let (mut global, gtmp) = hardening_store("note-peer-global");
+    global
+        .add_task("p1 global note target", None, vec![], None, None)
+        .unwrap();
+    let (mut local, ltmp) = hardening_store("note-peer-local");
+    local.scope = CardScope::Local;
+    global.scope = CardScope::Global;
+    local.peer = Some(Box::new(global));
+    local.active_scope = ScopeSelection::Auto;
+
+    local
+        .add_note("1", "claude", "routed to peer", None)
+        .unwrap();
+
+    let peer = local.peer.as_ref().unwrap();
+    let card = peer.find_task("1").unwrap();
+    assert!(
+        card.body.contains("routed to peer"),
+        "peer card missing note:\n{}",
+        card.body
+    );
+    let peer_events = fs::read_to_string(peer.tasks_path.join(".events.jsonl")).unwrap();
+    assert!(
+        peer_events.contains("\"action\":\"note\""),
+        "peer event log missing note event:\n{peer_events}"
+    );
+    let local_events_path = local.tasks_path.join(".events.jsonl");
+    if local_events_path.exists() {
+        let local_events = fs::read_to_string(&local_events_path).unwrap();
+        assert!(
+            !local_events.contains("\"action\":\"note\""),
+            "note event leaked into local store:\n{local_events}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&gtmp);
+    let _ = fs::remove_dir_all(&ltmp);
+}
+
 /// RED (Sourcery #27): doctor ignored archived cards and stuck dependents.
 #[test]
 fn test_doctor_checks_archive_and_stuck_dependents() {
