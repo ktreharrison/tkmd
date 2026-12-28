@@ -31,11 +31,12 @@ impl CardLock {
         use std::os::unix::io::AsRawFd;
         const LOCK_EX: i32 = 2;
         const LOCK_UN: i32 = 8;
+        const MAX_RETRIES: usize = 1024;
 
         // Hidden sibling (`.tk-001-x.lock`) so lock files stay out of Obsidian and `ls`.
         let lock_path = Self::lock_path_for(path);
 
-        for _ in 0..64 {
+        for attempt in 0..MAX_RETRIES {
             let file = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -61,6 +62,11 @@ impl CardLock {
 
             // SAFETY: `file` is a live, owned `File` whose descriptor stays open for this call.
             unsafe { flock(file.as_raw_fd(), LOCK_UN) };
+            if attempt >= 8 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            } else {
+                std::thread::yield_now();
+            }
         }
 
         bail!("Failed to stabilize exclusive lock on {:?}", lock_path)
@@ -128,6 +134,7 @@ impl CardLock {
     /// wake-up signal, never permission to proceed.
     pub fn acquire_exclusive(path: &Path) -> Result<Self> {
         let lock_path = Self::lock_path_for(path);
+        let mut perm_denied_retries = 0usize;
 
         for _ in 0..10_000 {
             match std::fs::OpenOptions::new()
@@ -143,6 +150,7 @@ impl CardLock {
                     return Ok(Self { file, lock_path });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    perm_denied_retries = 0;
                     if let Ok(existing) = std::fs::OpenOptions::new()
                         .read(true)
                         .write(true)
@@ -151,6 +159,17 @@ impl CardLock {
                         let _ = existing.lock();
                         let _ = existing.unlock();
                     }
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::PermissionDenied
+                        && perm_denied_retries < 200 =>
+                {
+                    // On Windows, `remove_file` while another waiter still holds the handle open
+                    // leaves the path briefly delete-pending, causing `create_new` to fail with
+                    // `ERROR_ACCESS_DENIED` (os error 5) instead of `AlreadyExists`. Retry briefly
+                    // with a cap so genuine directory permission errors still fail promptly.
+                    perm_denied_retries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(1));
                 }
                 Err(e) => {
                     return Err(e)
