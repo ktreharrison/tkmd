@@ -25,6 +25,70 @@ pub fn is_human(name: &str) -> bool {
             .unwrap_or(false)
 }
 
+/// Operator-registered CLI command for an agent harness outside tkmd's built-in named set.
+/// Set via `[policy] agent_commands.<name>` in config (see `register_agent_policy`). Fixes
+/// `tk u`'s resume lookup for an unlisted owner name (issue #24): without one of these, an
+/// unrecognized name falls back to guessing `<name> -r <sid>`, which is only a real command
+/// when the name happens to also be a CLI binary.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentCommand {
+    /// Command to continue the agent's most recent session (e.g. "indie -c").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continue_cmd: Option<String>,
+    /// Template to resume a specific session id; `{sid}` is replaced with it
+    /// (e.g. "indie -r {sid}").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_cmd: Option<String>,
+}
+
+/// Extra "this is an AI agent session" environment variable names registered via
+/// `[policy] agent_session_vars`, in addition to tkmd's built-in list (issue #24: a harness
+/// not on the built-in list is invisible to the TTY sign-off gate and `tk u`'s session lookup).
+static EXTRA_AGENT_SESSION_VARS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+/// Operator-registered resume/continue command templates, keyed by lowercased agent name.
+static AGENT_COMMANDS: OnceLock<Mutex<BTreeMap<String, AgentCommand>>> = OnceLock::new();
+
+/// Register the config-driven agent policy (`[policy] agent_session_vars`,
+/// `[policy] agent_commands`) so it's visible to the free functions below. Called once per
+/// loaded store (local and global both contribute, same as `set_human_owner`), so this is
+/// additive, not a replace.
+pub fn register_agent_policy(session_vars: &[String], commands: &BTreeMap<String, AgentCommand>) {
+    if let Ok(mut vars) = EXTRA_AGENT_SESSION_VARS
+        .get_or_init(Default::default)
+        .lock()
+    {
+        for name in session_vars {
+            let n = name.trim().to_string();
+            if !n.is_empty() && !vars.contains(&n) {
+                vars.push(n);
+            }
+        }
+    }
+    if let Ok(mut map) = AGENT_COMMANDS.get_or_init(Default::default).lock() {
+        for (name, cmd) in commands {
+            let n = name.trim().trim_start_matches('@').to_lowercase();
+            if !n.is_empty() {
+                map.insert(n, cmd.clone());
+            }
+        }
+    }
+}
+
+/// Every extra agent-session env var name registered so far, beyond the built-in list.
+pub(crate) fn extra_agent_session_vars() -> Vec<String> {
+    EXTRA_AGENT_SESSION_VARS
+        .get()
+        .and_then(|m| m.lock().ok().map(|v| v.clone()))
+        .unwrap_or_default()
+}
+
+fn configured_agent_command(name: &str) -> Option<AgentCommand> {
+    AGENT_COMMANDS
+        .get()
+        .and_then(|m| m.lock().ok().and_then(|map| map.get(name).cloned()))
+}
+
 /// Task lifecycle states — maps 1:1 to Obsidian 1.14 Bases Kanban columns.
 /// Includes `PendingClose` so AI agents submit work for evaluation/sign-off before `Done`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,6 +230,12 @@ pub struct ReviewReceipt {
 /// Verified CLI command to CONTINUE the most recent session for a given agent in the current workspace.
 pub fn agent_continue_cmd(agent: &str) -> Option<String> {
     let a = agent.trim().trim_start_matches('@').to_lowercase();
+    // An explicitly configured global `[policy] agent_commands.<name>` entry takes precedence
+    // over human-owner classification and built-in/generic guesses, while leaving unset fields
+    // free to fall back below.
+    if let Some(cmd) = configured_agent_command(&a).and_then(|c| c.continue_cmd) {
+        return Some(cmd);
+    }
     if is_human(&a) {
         return None;
     }
@@ -196,6 +266,9 @@ pub fn agent_resume_cmd(agent: &str, sid: Option<&str>) -> Option<String> {
     // If user stored a full command string (e.g. "agy -c" or "claude -r 8y9380573586"), return as-is
     if raw.contains(' ') {
         return Some(raw.to_string());
+    }
+    if let Some(tpl) = configured_agent_command(&a).and_then(|c| c.resume_cmd) {
+        return Some(tpl.replace("{sid}", raw));
     }
     if is_human(&a) {
         return None;
@@ -358,5 +431,77 @@ mod tests {
             "resume_command must not emit raw ESC bytes: {cmd:?}"
         );
         assert!(cmd.starts_with("claude -r "));
+    }
+
+    /// Issue #24, direction 1: a `[policy] agent_commands` entry lets `tk u` produce a real
+    /// command for an owner name outside the built-in set, instead of guessing `<owner> -r
+    /// <sid>`. Uses a name no other test or built-in match arm touches, so it's safe next to
+    /// `test_every_configured_owner_is_human` under cargo's parallel test runner.
+    #[test]
+    fn registered_agent_command_overrides_generic_guess_for_tk_u() {
+        register_agent_policy(
+            &["TKMD_TEST_HARNESS_SESSION_ID".to_string()],
+            &BTreeMap::from([(
+                "indie-test-harness".to_string(),
+                AgentCommand {
+                    continue_cmd: Some("indie-test-harness -c".to_string()),
+                    resume_cmd: Some("indie-test-harness -r {sid}".to_string()),
+                },
+            )]),
+        );
+        assert_eq!(
+            agent_continue_cmd("indie-test-harness"),
+            Some("indie-test-harness -c".to_string())
+        );
+        assert_eq!(
+            agent_resume_cmd("indie-test-harness", Some("abc123")),
+            Some("indie-test-harness -r abc123".to_string())
+        );
+        assert!(extra_agent_session_vars().contains(&"TKMD_TEST_HARNESS_SESSION_ID".to_string()));
+        // An unregistered name of the same shape still gets the pre-existing generic guess —
+        // proof the registry is additive, not a behavior change for everyone else.
+        assert_eq!(
+            agent_resume_cmd("some-other-unregistered-name", Some("abc123")),
+            Some("some-other-unregistered-name -r abc123".to_string())
+        );
+    }
+
+    #[test]
+    fn partial_agent_command_falls_back_for_unset_operation() {
+        register_agent_policy(
+            &[],
+            &BTreeMap::from([
+                (
+                    "partial-resume-only".to_string(),
+                    AgentCommand {
+                        continue_cmd: None,
+                        resume_cmd: Some("custom-resume {sid}".to_string()),
+                    },
+                ),
+                (
+                    "partial-continue-only".to_string(),
+                    AgentCommand {
+                        continue_cmd: Some("custom-continue".to_string()),
+                        resume_cmd: None,
+                    },
+                ),
+            ]),
+        );
+        assert_eq!(
+            agent_resume_cmd("partial-resume-only", Some("s1")),
+            Some("custom-resume s1".to_string())
+        );
+        assert_eq!(
+            agent_continue_cmd("partial-resume-only"),
+            Some("partial-resume-only -c".to_string())
+        );
+        assert_eq!(
+            agent_continue_cmd("partial-continue-only"),
+            Some("custom-continue".to_string())
+        );
+        assert_eq!(
+            agent_resume_cmd("partial-continue-only", Some("s2")),
+            Some("partial-continue-only -r s2".to_string())
+        );
     }
 }
