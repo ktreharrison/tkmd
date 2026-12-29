@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-29
+
+### Added
+- **Config-driven AI agent recognition and resume commands (#24, PR #42):** Added `[policy] agent_session_vars` and `[policy.agent_commands.<name>]` (`resume_cmd` / `continue_cmd` templates with `{sid}`), honored strictly from the global user config and cleared from repo-local `.tkmd.toml` to prevent secret exfiltration and command hijacking.
+- **Compile-time and CI-enforced code invariants (PR #44, PR #45):** Added `#![deny(clippy::undocumented_unsafe_blocks)]` crate-wide, `#![deny(clippy::print_stdout)]` in `src/store/` and `src/mcp.rs`, `#[must_use]` on `CardLock`, and `tests/invariants.rs` enforcing a 2-line maximum comment block length (no `/* ... */` blocks) and forbidding review/issue archaeology markers across `src/` and `tests/`.
+
+### Changed
+- **Store-free CLI dispatch and internal simplification (PR #44):** Dispatched `tk init`, `tk banner`, and `tk completions` before `TaskStore::load_with_scope` (removing the eager-load config snapshot workaround). Deduplicated `CardLock` struct and `lock_path_for` across Unix/non-Unix, Markdown H2 section updates (`replace_h2_section`), open-card locked mutations (`mutate_open_card_locked`), CLI actor defaults (`default_actor`), `short_id`, and CPM table footers.
+- **Documentation and design system refresh (PR #46):** Restructured `README.md` (Pyramid Principle + 4MAT), added `DESIGN.md` palette and `assets/lifecycle.svg`, harmonized `assets/logo.svg`, and synced `docs/design.md` with `v0.6.0+` `[policy]` options, Windows `CardLock` (`File::lock`/`LockFileEx`), and `task_dod_check`.
+- **Comment cleanup and policy update (PR #45):** Stripped 900+ lines of non-essential comments across `src/` and `tests/`, keeping only Clap `--help` strings, `// SAFETY:` comments, and 4 single-line external OS-quirk notes, and updated `AGENTS.md` Section 6.
+
+### Fixed
+- **High-contention and Windows `CardLock` reliability (PR #43):** Raised the Unix lock retry bound from 64 to 1,024 with yield/sleep backoff, and added capped retry for transient Windows delete-pending `PermissionDenied` errors on `create_new`.
+- **Peer-store routing and rollback on `TaskStore::add_note` (PR #44):** `add_note` now writes and logs events to the owning peer store, `mutate_open_card_locked` surfaces rollback errors if restoring the card fails, and `log_event` writes each JSONL line and trailing newline in a single `write_all` call under `O_APPEND`.
+- **Wide Unicode/CJK column alignment in CLI tables (PR #44):** Unified truncation on `analytics::truncate_vis` and padded `color_owner`, `format_title_cell` (including sanitized project badges), and CPM Tier 2 owner cells by display columns (`analytics::display_width` / `analytics::pad_vis`).
+- **Case-insensitive normalized ID matching in `tk dep --tree <id>` (PR #44):** `task_id_matches` normalizes both query and card IDs so `TK-002` matches `tk-002`.
+
 ## [0.6.0] - 2026-12-27
 
 ### Added
