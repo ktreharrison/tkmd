@@ -35,29 +35,9 @@ AI coding agents move fast, but standard issue trackers leave three gaps in mult
 
 ### Multi-Agent Lifecycle
 
-```mermaid
-flowchart TD
-    subgraph Phase1["1. Autonomous Planning & Decomp"]
-        Lead["Lead Architect / Human"] -->|"Decomposes spec"| T1["Task 1: Core API\n(Status: ready)"]
-        Lead -->|"Declares dependency"| T2["Task 2: Frontend\n(Status: blocked by Task 1)"]
-        T1 -.->|"Mathematical CPM\n(tk dep --cpm)"| Critical["Critical Path: Task 1 → Task 2\nZero Buffer"]
-    end
-
-    subgraph Phase2["2. Guarded Subagent Execution"]
-        T1 -->|"Claimed (tk c 1)"| Agent1["Backend Subagent\n(Attaches session ID)"]
-        Agent1 -->|"Shell eval passes ✅"| Gate["Review Gate: pending-close\n(tk r 1)"]
-        Gate -->|"Human Sign-Off (tk d 1)"| Done["Task 1: done"]
-    end
-
-    subgraph Phase3["3. Automatic Blocker Cascade"]
-        Done ==>|"Auto-unblocks"| T2Ready["Task 2: promoted to ready"]
-        T2Ready -->|"Claimed (tk c 2)"| Agent2["Frontend Subagent\n(Attaches session ID)"]
-    end
-
-    style Critical fill:#1e293b,stroke:#ef4444,stroke-width:2px,color:#f87171
-    style Done fill:#1e293b,stroke:#10b981,stroke-width:2px,color:#4ade80
-    style Gate fill:#1e293b,stroke:#f59e0b,stroke-width:2px,color:#fbbf24
-```
+<p align="center">
+  <img src="assets/lifecycle.svg" alt="tkmd architecture and multi-agent lifecycle" width="840">
+</p>
 
 1. **Plan without loops:** Decompose work into tasks and run `tk dep --dsm` to catch circular deadlocks before coding starts.
 2. **Prioritize the critical path:** `tk dep --cpm` calculates early start (ES), late finish (LF), and schedule buffers. Assign agents to zero-buffer tasks first.
