@@ -4,7 +4,7 @@ This document describes the architecture and design of `tkmd`.
 `tkmd` is a single-binary program management engine and AI agent governance system.
 It stores tasks in local Markdown files.
 
-> **TL;DR (Architecture in 5 seconds):** Tasks live as plain `.md` files with YAML frontmatter plus an append-only `.events.jsonl` ledger. Cross-platform file locks (`flock` on Unix, `LockFileEx` via `File::lock` on Windows) serialize concurrent writers with zero daemons. Agents work via CLI or stdio MCP, pass automated `eval` checks, and stop at `pending-close` until human sign-off (`tk d`) or a pre-approved check (`tk auto`) closes the card.
+> **TL;DR (Architecture in 5 seconds):** Tasks live as plain `.md` files with YAML frontmatter plus an append-only `.events.jsonl` ledger. Cross-platform file locks (`flock` on Unix, `LockFileEx` via `File::lock` on Windows) serialize concurrent writers with zero daemons. Agents work via CLI or stdio MCP, pass any configured `eval` check (or require one on every task via `require_eval = true`), and stop at `pending-close` until human sign-off (`tk d`) or a pre-approved check (`tk auto`) closes the card.
 
 ---
 
@@ -141,8 +141,8 @@ Who is calling does not come from the `--actor` name. Approval is decided by how
 [policy]
 require_eval = true            # no-eval tasks cannot reach pending-close
 eval_timeout_secs = 600        # kill a hung eval (and its children); 0 = no limit
-allow_non_tty_yes = false      # allow `tk d -y` / `tk auto -y` in Raycast/Obsidian when no agent env vars exist
-assign_on_claim = false        # leave new tasks unassigned unless `@owner` is given; `tk c` assigns them
+allow_non_tty_yes = false      # set true to allow `tk d -y` / `tk auto -y` in Raycast/Obsidian when no agent env vars exist
+assign_on_claim = false        # set true to leave new tasks unassigned unless `@owner` is given; `tk c` assigns them
 stale_eval_days = 7            # warn at sign-off when a receipt is at least N days old; 0 disables
 agent_session_vars = []        # extra agent-session env vars (global config only)
 

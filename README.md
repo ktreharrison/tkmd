@@ -9,7 +9,7 @@
 
 ---
 
-**`tkmd` (`tk` / `tkmd`) is a single-binary, 100% local task engine and guardrail harness for developers working with AI coding agents.** It stores every task as a plain Markdown card (`tasks/tk-XXX-*.md`), schedules work mathematically with CPM and DSM, and prevents agents from closing tasks until automated shell checks pass and a human signs off.
+**`tkmd` (`tk` / `tkmd`) is a single-binary, 100% local task engine and guardrail harness for developers working with AI coding agents.** It stores every task as a plain Markdown card (`tasks/tk-XXX-*.md`), schedules work mathematically with CPM and DSM, and prevents agents from closing tasks until configured shell checks pass (enforceable for all tasks via `require_eval = true`) and a human signs off.
 
 <p align="center">
   <img src="assets/demo.gif" alt="tkmd interactive terminal recording" width="760">
@@ -23,7 +23,7 @@ AI coding agents move fast, but standard issue trackers leave three gaps in mult
 
 | Problem | How `tkmd` solves it |
 | :--- | :--- |
-| **Premature "done" claims** | Agents must run `eval` shell checks and submit to `pending-close` (`tk r`). Only a human at a terminal (`tk d`) or a pre-approved check (`tk auto`) closes a task. Agents cannot close tasks as your proxy. See [Human Sign-Off](docs/design.md#human-sign-off). |
+| **Premature "done" claims** | Agents must pass any configured `eval` shell check (or require one on every task via `[policy] require_eval = true`) and submit to `pending-close` (`tk r`). By default only a human at a terminal (`tk d`) closes tasks, with opt-ins for pre-approved checks (`tk auto`) and non-TTY human runners (`allow_non_tty_yes = true`). Agents cannot close tasks as your proxy. Note: terminal sign-off is a workflow harness, not OS-level authentication (see [Human Sign-Off](docs/design.md#human-sign-off) and [Trust model](docs/design.md#trust-model)). |
 | **Lost agent sessions** | Claiming a task (`tk c`) stores the agent's session ID. One command (`tk u <id>`) reopens that exact conversation. |
 | **Parallel collisions & deadlocks** | Cross-platform advisory file locking (POSIX `flock` on Unix, `LockFileEx` via `File::lock` on Windows) prevents write collisions. `tk dep --dsm` detects circular dependencies, and `tk dep --cpm` identifies the zero-buffer critical path. |
 
@@ -99,6 +99,7 @@ tk init -L
 ### First 60 Seconds
 
 ```bash
+# Inside your project repo (after `tk init -L`, so `cargo test` runs at the repo root):
 tk a p1 Fix auth timeout +api --eval "cargo test"   # Add task (status: ready)
 tk c 1 -o claude -s "claude -r abc123"              # Claim & record session
 tk eval 1                                           # Run automated verification
@@ -168,8 +169,8 @@ Customize enforcement, automation, and unlisted agent harnesses in your **global
 [policy]
 require_eval = true            # block no-eval tasks from reaching pending-close
 eval_timeout_secs = 600        # kill hung eval trees; 0 = no limit
-allow_non_tty_yes = false      # allow `tk d -y` / `tk auto -y` for Raycast/Obsidian when no agent env var is set
-assign_on_claim = false        # leave new tasks unassigned until `tk c`
+allow_non_tty_yes = false      # set true to allow `tk d -y` / `tk auto -y` for Raycast/Obsidian when no agent env var is set
+assign_on_claim = false        # set true to leave new tasks unassigned until `tk c`
 stale_eval_days = 7            # warn at sign-off when a receipt is at least N days old (0 disables)
 agent_session_vars = []        # extra agent env vars (global config only)
 
