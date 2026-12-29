@@ -3,11 +3,8 @@ use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
-/// Every configured human owner (`default_owner` of each loaded store).
 static HUMAN_OWNERS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
-/// Register a configured human owner so session helpers never treat them as an agent CLI.
-/// Local and global stores may configure different owners; all of them count.
 pub fn set_human_owner(name: &str) {
     let n = name.trim().trim_start_matches('@').to_lowercase();
     if let Ok(mut set) = HUMAN_OWNERS.get_or_init(Default::default).lock() {
@@ -15,7 +12,6 @@ pub fn set_human_owner(name: &str) {
     }
 }
 
-/// True for the configured owner and the generic human labels.
 pub fn is_human(name: &str) -> bool {
     let n = name.trim().trim_start_matches('@').to_lowercase();
     matches!(n.as_str(), "ken" | "human" | "user" | "")
@@ -25,34 +21,18 @@ pub fn is_human(name: &str) -> bool {
             .unwrap_or(false)
 }
 
-/// Operator-registered CLI command for an agent harness outside tkmd's built-in named set.
-/// Set via `[policy] agent_commands.<name>` in config (see `register_agent_policy`). Fixes
-/// `tk u`'s resume lookup for an unlisted owner name (issue #24): without one of these, an
-/// unrecognized name falls back to guessing `<name> -r <sid>`, which is only a real command
-/// when the name happens to also be a CLI binary.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AgentCommand {
-    /// Command to continue the agent's most recent session (e.g. "indie -c").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continue_cmd: Option<String>,
-    /// Template to resume a specific session id; `{sid}` is replaced with it
-    /// (e.g. "indie -r {sid}").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_cmd: Option<String>,
 }
 
-/// Extra "this is an AI agent session" environment variable names registered via
-/// `[policy] agent_session_vars`, in addition to tkmd's built-in list (issue #24: a harness
-/// not on the built-in list is invisible to the TTY sign-off gate and `tk u`'s session lookup).
 static EXTRA_AGENT_SESSION_VARS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 
-/// Operator-registered resume/continue command templates, keyed by lowercased agent name.
 static AGENT_COMMANDS: OnceLock<Mutex<BTreeMap<String, AgentCommand>>> = OnceLock::new();
 
-/// Register the config-driven agent policy (`[policy] agent_session_vars`,
-/// `[policy] agent_commands`) so it's visible to the free functions below. Called once per
-/// loaded store (local and global both contribute, same as `set_human_owner`), so this is
-/// additive, not a replace.
 pub fn register_agent_policy(session_vars: &[String], commands: &BTreeMap<String, AgentCommand>) {
     if let Ok(mut vars) = EXTRA_AGENT_SESSION_VARS
         .get_or_init(Default::default)
@@ -75,7 +55,6 @@ pub fn register_agent_policy(session_vars: &[String], commands: &BTreeMap<String
     }
 }
 
-/// Every extra agent-session env var name registered so far, beyond the built-in list.
 pub(crate) fn extra_agent_session_vars() -> Vec<String> {
     EXTRA_AGENT_SESSION_VARS
         .get()
@@ -89,8 +68,6 @@ fn configured_agent_command(name: &str) -> Option<AgentCommand> {
         .and_then(|m| m.lock().ok().and_then(|map| map.get(name).cloned()))
 }
 
-/// Task lifecycle states — maps 1:1 to Obsidian 1.14 Bases Kanban columns.
-/// Includes `PendingClose` so AI agents submit work for evaluation/sign-off before `Done`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TaskStatus {
@@ -131,7 +108,6 @@ impl TaskStatus {
     }
 }
 
-/// YAML frontmatter stored at the top of each `tasks/tk-XXX-*.md` card.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskFrontmatter {
     pub id: String,
@@ -149,53 +125,36 @@ pub struct TaskFrontmatter {
     pub project: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
-    /// Estimated or recorded task duration (e.g. "45s", "15m", "2h", "3d")
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration: Option<String>,
-    /// Active/latest agent session ID or full resume command (e.g. "8y9380573586" or "agy -c")
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
-    /// Task IDs that this task depends on (must be done before this can start)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocked_by: Vec<String>,
-    /// Downstream task IDs waiting on this task
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocks: Vec<String>,
-    /// History of all agent sessions that worked on this task across handoffs (e.g. ["agy: a9b656ba...", "hermes: 8y9380573586"])
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sessions: Vec<String>,
-    /// Definition of Done criteria (human/agent acceptance checklist)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dod: Vec<String>,
-    /// Executable shell command to verify task completion (exit 0 = pass)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eval: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eval_status: Option<String>,
-    /// The `eval` command as it stood when the task was claimed, so a reviewer can see
-    /// whether the agent changed its own check while working.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claimed_eval: Option<String>,
-    /// Git blob hash of each repo file the eval command names, pinned with `claimed_eval`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub claimed_eval_inputs: BTreeMap<String, String>,
-    /// When the check (eval command + inputs) was pinned: first claim, or `tk auto`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_pinned_at: Option<String>,
-    /// What the agent submitted for review: the exact output snapshot and the check that passed on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<ReviewReceipt>,
-    /// The eval command a human approved for auto-acceptance (`tk auto`). When the task's
-    /// current `eval` equals this and passes on submit, the task closes without a manual sign-off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_eval: Option<String>,
-    /// Hashes of the eval's input files when `tk auto` approved it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub approved_eval_inputs: BTreeMap<String, String>,
-    /// How the final sign-off was given (`interactive` or `auto:eval`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<String>,
-    /// Where this change lands (e.g. `origin/main` or a PR/CR URL), checked at sign-off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ships_to: Option<String>,
     pub created: String,
@@ -204,35 +163,25 @@ pub struct TaskFrontmatter {
     pub _organized: bool,
 }
 
-/// Recorded at `pending-close`: binds the eval result to the exact output under review.
-/// `snapshot` is a git tree hash of the working tree (task cards excluded); `None` outside a git repo.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<String>,
-    /// Why there is no snapshot (e.g. `not a git repository`, `git unavailable`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval: Option<String>,
-    /// Git blob hash of each repo file the eval names, at submit.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub eval_inputs: BTreeMap<String, String>,
-    /// How the check (eval command or its files) changed since it was pinned at claim, if it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_changed: Option<String>,
-    /// `passed` or `no-eval`
     pub eval_result: String,
     pub submitted_by: String,
     pub submitted_at: String,
 }
 
-/// Verified CLI command to CONTINUE the most recent session for a given agent in the current workspace.
 pub fn agent_continue_cmd(agent: &str) -> Option<String> {
     let a = agent.trim().trim_start_matches('@').to_lowercase();
-    // An explicitly configured global `[policy] agent_commands.<name>` entry takes precedence
-    // over human-owner classification and built-in/generic guesses, while leaving unset fields
-    // free to fall back below.
     if let Some(cmd) = configured_agent_command(&a).and_then(|c| c.continue_cmd) {
         return Some(cmd);
     }
@@ -251,7 +200,6 @@ pub fn agent_continue_cmd(agent: &str) -> Option<String> {
     }
 }
 
-/// Verified CLI command to RESUME a specific session ID (or continue if `sid` is "latest"/"-c"/empty) for a given agent.
 pub fn agent_resume_cmd(agent: &str, sid: Option<&str>) -> Option<String> {
     let a = agent.trim().trim_start_matches('@').to_lowercase();
     let raw = sid.map(str::trim).unwrap_or("");
@@ -263,7 +211,6 @@ pub fn agent_resume_cmd(agent: &str, sid: Option<&str>) -> Option<String> {
     {
         return agent_continue_cmd(&a);
     }
-    // If user stored a full command string (e.g. "agy -c" or "claude -r 8y9380573586"), return as-is
     if raw.contains(' ') {
         return Some(raw.to_string());
     }
@@ -287,8 +234,6 @@ pub fn agent_resume_cmd(agent: &str, sid: Option<&str>) -> Option<String> {
 }
 
 impl TaskFrontmatter {
-    /// Synthesize the runnable CLI resume command for this task's active agent session.
-    /// Falls back to the agent's `--continue` command (e.g. `agy -c`) if the owner is an AI agent without an explicit ID.
     pub fn resume_command(&self) -> Option<String> {
         if let Some(ref sid) = self.session_id {
             let clean_sid = crate::store::sanitize_text(sid);
@@ -296,7 +241,6 @@ impl TaskFrontmatter {
                 if clean_sid.contains(' ') {
                     return Some(clean_sid);
                 }
-                // Even if current owner is "ken" (e.g. during sign-off), check `sessions` history for which agent owns this `sid`
                 for entry in self.sessions.iter().rev() {
                     if let Some((ag, rest)) = entry.split_once(':')
                         && rest.contains(&clean_sid)
@@ -312,12 +256,10 @@ impl TaskFrontmatter {
         agent_continue_cmd(&self.owner)
     }
 
-    /// Synthesize the `--continue` command for this task's agent (e.g. `agy -c`, `claude -c`, `codex resume --last`).
     pub fn continue_command(&self) -> Option<String> {
         if let Some(cmd) = agent_continue_cmd(&self.owner) {
             return Some(cmd);
         }
-        // If current owner is human ("ken"), check the most recent agent in `sessions`
         for entry in self.sessions.iter().rev() {
             if let Some((ag, _)) = entry.split_once(':')
                 && let Some(cmd) = agent_continue_cmd(ag.trim())
@@ -333,7 +275,6 @@ fn default_true() -> bool {
     true
 }
 
-/// Scope of the task card: repository-local project task or global workspace/vault task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 #[derive(Default)]
@@ -352,7 +293,6 @@ impl std::fmt::Display for CardScope {
     }
 }
 
-/// Complete in-memory representation of a task card (YAML frontmatter + Markdown body).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskCard {
     #[serde(flatten)]
@@ -363,7 +303,6 @@ pub struct TaskCard {
     pub scope: CardScope,
 }
 
-/// Append-only audit event written to `tasks/.events.jsonl` for DuckDB analysis.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskEvent {
     pub timestamp: String,
@@ -382,7 +321,6 @@ pub struct TaskEvent {
 mod tests {
     use super::*;
 
-    /// RED (Sourcery #23): only the first configured owner was registered as human.
     #[test]
     fn test_every_configured_owner_is_human() {
         set_human_owner("alice-owner");
@@ -433,10 +371,6 @@ mod tests {
         assert!(cmd.starts_with("claude -r "));
     }
 
-    /// Issue #24, direction 1: a `[policy] agent_commands` entry lets `tk u` produce a real
-    /// command for an owner name outside the built-in set, instead of guessing `<owner> -r
-    /// <sid>`. Uses a name no other test or built-in match arm touches, so it's safe next to
-    /// `test_every_configured_owner_is_human` under cargo's parallel test runner.
     #[test]
     fn registered_agent_command_overrides_generic_guess_for_tk_u() {
         register_agent_policy(
@@ -458,8 +392,6 @@ mod tests {
             Some("indie-test-harness -r abc123".to_string())
         );
         assert!(extra_agent_session_vars().contains(&"TKMD_TEST_HARNESS_SESSION_ID".to_string()));
-        // An unregistered name of the same shape still gets the pre-existing generic guess —
-        // proof the registry is additive, not a behavior change for everyone else.
         assert_eq!(
             agent_resume_cmd("some-other-unregistered-name", Some("abc123")),
             Some("some-other-unregistered-name -r abc123".to_string())

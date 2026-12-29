@@ -35,17 +35,16 @@ fn cli_styles() -> Styles {
         .error(AnsiColor::Red.on_default().effects(Effects::BOLD))
 }
 
-// ANSI colors tuned to Ken's Starship palette (`ken-custom`)
 const RESET: Ansi = Ansi("\x1b[0m");
 const BOLD: Ansi = Ansi("\x1b[1m");
 const BOLD_WHITE: Ansi = Ansi("\x1b[1;97m");
 const DIM: Ansi = Ansi("\x1b[2m");
-const RED: Ansi = Ansi("\x1b[38;2;224;108;117m"); // #e06c75
-const ORANGE: Ansi = Ansi("\x1b[38;2;254;128;25m"); // #fe8019
-const AQUA: Ansi = Ansi("\x1b[38;2;86;182;194m"); // #56b6c2
-const BLUE: Ansi = Ansi("\x1b[38;2;74;142;194m"); // #4a8ec2
-const GREEN: Ansi = Ansi("\x1b[38;2;152;195;121m"); // #98c379
-const PURPLE: Ansi = Ansi("\x1b[38;2;198;120;221m"); // #c678dd
+const RED: Ansi = Ansi("\x1b[38;2;224;108;117m");
+const ORANGE: Ansi = Ansi("\x1b[38;2;254;128;25m");
+const AQUA: Ansi = Ansi("\x1b[38;2;86;182;194m");
+const BLUE: Ansi = Ansi("\x1b[38;2;74;142;194m");
+const GREEN: Ansi = Ansi("\x1b[38;2;152;195;121m");
+const PURPLE: Ansi = Ansi("\x1b[38;2;198;120;221m");
 
 #[derive(Parser)]
 #[command(
@@ -213,9 +212,8 @@ enum Commands {
         /// Accept a check (eval command or its script) that changed since the task was claimed
         #[arg(long)]
         accept_changed_eval: bool,
-        /// Who is asking to close the task (default: your configured owner). Must match the
-        /// task's current owner or the command is refused; approval still comes from a person
-        /// at an interactive terminal.
+        /// Who is asking to close the task (default: your configured owner).
+        /// Must match the current owner; approval requires a terminal (or -y with allow_non_tty_yes).
         #[arg(short, long)]
         actor: Option<String>,
         /// Optional completion note or [[wikilink]]
@@ -319,7 +317,7 @@ enum Commands {
         /// Relative path to Daily Notes folder in Obsidian mode (default: journals/daily)
         #[arg(long, default_value = "journals/daily")]
         daily: String,
-        /// Overwrite an existing local or global config instead of refusing (issue #13)
+        /// Overwrite an existing local or global config instead of refusing
         #[arg(short, long)]
         force: bool,
     },
@@ -493,7 +491,6 @@ unsafe extern "C" {
     fn ioctl(fd: i32, request: u64, ...) -> i32;
 }
 
-/// Detect live terminal column width via `$COLUMNS` or POSIX `ioctl(TIOCGWINSZ)`.
 fn terminal_width() -> usize {
     if let Ok(cols) = std::env::var("COLUMNS")
         && let Ok(n) = cols.trim().parse::<usize>()
@@ -520,7 +517,6 @@ fn terminal_width() -> usize {
                 ws_ypixel: 0,
             };
             // SAFETY: `ws` is a valid stack-allocated `#[repr(C)] WinSize` matching POSIX `struct winsize`
-            // (four `u16` fields = 8 bytes), and `TIOCGWINSZ` writes exactly `struct winsize`.
             let rc = unsafe { ioctl(fd, TIOCGWINSZ, &mut ws) };
             if rc == 0 && ws.ws_col >= 30 {
                 return ws.ws_col as usize;
@@ -832,11 +828,6 @@ fn run_init(args: InitArgs) -> Result<()> {
     Ok(())
 }
 
-/// Split a stored resume command into a binary plus its arguments, honoring `'...'`/`"..."`
-/// grouping so an argument or path containing a space round-trips through `tk c -s "..."` and
-/// back out through `tk u` (issue #21). This only tokenizes the string into words; it never
-/// hands it to a shell, so a metacharacter in an agent-supplied session string — later run by a
-/// human via `tk u` — stays literal argument text instead of being interpreted.
 fn shell_split(s: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut cur = String::new();
@@ -844,8 +835,6 @@ fn shell_split(s: &str) -> Vec<String> {
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
         match c {
-            // No escaping at all inside single quotes (POSIX): every byte up to the next `'`
-            // is literal, including a backslash.
             '\'' => {
                 in_word = true;
                 for c2 in chars.by_ref() {
@@ -855,9 +844,6 @@ fn shell_split(s: &str) -> Vec<String> {
                     cur.push(c2);
                 }
             }
-            // Inside double quotes, a backslash escapes the next character (so `\"` can sit
-            // inside the quoted string without ending it early -- sourcery: "resume arguments
-            // are split incorrectly").
             '"' => {
                 in_word = true;
                 while let Some(c2) = chars.next() {
@@ -868,8 +854,6 @@ fn shell_split(s: &str) -> Vec<String> {
                     }
                 }
             }
-            // A backslash outside any quotes also escapes the next character, so `\ ` is a
-            // literal space rather than a word boundary.
             '\\' => {
                 in_word = true;
                 cur.push(chars.next().unwrap_or('\\'));
@@ -892,11 +876,6 @@ fn shell_split(s: &str) -> Vec<String> {
     words
 }
 
-/// Prepend the same cycle warning `tk dep --dsm` already prints, to any human-readable view
-/// built from `compute_cpm`'s schedule (issues #15, #17): a CPM schedule is mathematically
-/// undefined on a graph `--dsm` would flag as circular, so every such view says so now, not
-/// only `--dsm`. `--json`/MCP consumers get the same signal via `has_cycle`/`cycle_edges`
-/// without this (printing here would corrupt their JSON output).
 fn print_cycle_warning_if_any(analysis: &crate::analytics::CpmAnalysis) {
     if !analysis.has_cycle {
         return;
@@ -940,7 +919,6 @@ fn color_status(st: &TaskStatus) -> String {
     }
 }
 
-/// 5-character compact status badge for split-screen / medium terminals
 fn color_status_compact(st: &TaskStatus) -> String {
     match st {
         TaskStatus::Inbox => format!("{DIM}◌ inb{RESET}"),
@@ -973,7 +951,6 @@ fn format_title_cell(title: &str, proj: Option<&str>, col_width: usize) -> Strin
         analytics::display_width(&proj_raw) + 1
     };
 
-    // Show right-aligned [[project]] badge when at least 22 cols remain for the title itself
     if !proj_raw.is_empty() && col_width >= proj_len + 22 {
         let max_title = col_width - proj_len;
         let t = analytics::truncate_vis(title, max_title);
@@ -1193,7 +1170,6 @@ fn print_dashboard_table(store: &TaskStore, cards: &[TaskCard]) {
                     short_id
                 );
             } else {
-                // Compact responsive layout for split-screen / non-fullscreen panes (< 115 cols)
                 let ev_badge = match ev {
                     "passed" => format!("{GREEN}pass{RESET}"),
                     "passed (no-eval)" => format!("{DIM}pass{RESET}"),
@@ -1225,8 +1201,6 @@ fn print_dashboard_table(store: &TaskStore, cards: &[TaskCard]) {
     }
 
     if term_w >= 115 {
-        // TIER 1: Full 6-column table — stretches edge-to-edge across the terminal pane!
-        // Fixed overhead = 63 chars
         let title_col_width = term_w.saturating_sub(63).max(16);
         let title_bar = "─".repeat(title_col_width + 2);
         let title_hdr_pad = " ".repeat(title_col_width.saturating_sub(5));
@@ -1270,8 +1244,6 @@ fn print_dashboard_table(store: &TaskStore, cards: &[TaskCard]) {
             title_bar
         );
     } else if term_w >= 56 {
-        // TIER 2: Split-Screen / Medium 5-column table — stretches edge-to-edge across the pane!
-        // Fixed overhead = 36 chars
         let title_col_width = term_w.saturating_sub(36).max(12);
         let title_bar = "─".repeat(title_col_width + 2);
         let title_hdr_pad = " ".repeat(title_col_width.saturating_sub(5));
@@ -1313,7 +1285,6 @@ fn print_dashboard_table(store: &TaskStore, cards: &[TaskCard]) {
             title_bar
         );
     } else {
-        // TIER 3: Ultra-narrow pane (< 56 cols, fixed overhead = 20 chars)
         let title_col_width = term_w.saturating_sub(20).max(8);
         let title_bar = "─".repeat(title_col_width + 2);
         let title_hdr_pad = " ".repeat(title_col_width.saturating_sub(5));
@@ -1543,28 +1514,8 @@ fn print_review_card_summary(store: &TaskStore, c: &TaskCard) {
     }
 }
 
-/// Entry point for both `tk` and `tkmd`'s `main()`. Runs [`run`] on a thread with an explicit,
-/// generous stack instead of the process's default main-thread stack, then joins it.
-///
-/// Round 8 bug-bash on issue #31: every invocation overflowed the stack on `windows-latest`
-/// (including `--help`, which never reaches store code -- bisected with throwaway CI probes,
-/// see the issue), while an otherwise-identical probe binary with no `Cli::parse()` call passed.
-/// `Cli::parse()` has to build the full derived `Cli`/`Commands` tree (26+ subcommands, several
-/// with a dozen-plus fields) before it can do anything, even print help, and clap's derive macro
-/// expands that into one long builder call chain with no recursion and no loop -- a large but
-/// fixed, finite amount of one-time stack use, not unbounded. Round 7 already measured that this
-/// same call path fits inside Linux's 1 MiB default main-thread stack (artificially shrunk with
-/// `ulimit -s 1024` to match Windows' own 1 MiB default) with no error, so the frame sizes MSVC's
-/// debug build generates for the identical source must be larger than GCC/Clang's for at least
-/// one frame in that chain. 8 MiB matches Linux's typical interactive-shell default (`ulimit -s`)
-/// and leaves ample headroom either way, so every platform gets the same budget instead of
-/// Windows alone running thinner than Linux and macOS for identical code.
-///
-/// shortcut: this gives headroom to whichever frame(s) in `Cli::parse()`'s derive-generated code
-/// are the actual culprit without identifying it/them by name. If a future, much larger
-/// `Commands` enum ever needs more than 8 MiB in one pass, raise this constant rather than
-/// re-diagnosing from scratch; the next person has this comment's evidence as a starting point.
 pub fn main_entry() -> Result<()> {
+    // Windows defaults to a 1 MiB main thread stack; spawn a larger worker for clap.
     const STACK_SIZE: usize = 8 * 1024 * 1024;
     std::thread::Builder::new()
         .name("tk-main".to_string())
@@ -1771,10 +1722,6 @@ pub fn run() -> Result<()> {
                 );
             }
             println!("{DIM}File:       {}{RESET}\n", card.path);
-            // Render-time backstop (issue #20 / sourcery-finding-11): the body can carry a
-            // detail, DoD item, or note whose write path predates this PR or came from a card
-            // edited outside `tk`, so sanitize here too, not only at each individual writer.
-            // The multiline variant keeps `\n` -- the body is genuinely multi-line markdown.
             println!("{}", crate::store::sanitize_multiline_text(&card.body));
         }
         Commands::Claim {
@@ -1796,10 +1743,6 @@ pub fn run() -> Result<()> {
                     card.meta.id,
                     color_owner(&card.meta.owner, 9).trim(),
                     sess_info,
-                    // Render-time backstop (issue #20 / sourcery-finding-11): `card` is loaded
-                    // from disk by `claim_task`, which only sanitizes the new owner, not a
-                    // pre-existing title -- a card written before this sanitization existed, or
-                    // hand-edited outside `tk`, can still carry a raw control byte here.
                     crate::store::sanitize_text(&card.meta.title)
                 );
             }
@@ -1830,7 +1773,6 @@ pub fn run() -> Result<()> {
                 if continue_latest {
                     model::agent_continue_cmd(ag)
                 } else {
-                    // Find matching agent in `card.meta.sessions` (most recent first)
                     let found_sid = card.meta.sessions.iter().rev().find_map(|entry| {
                         let (a, s) = entry.split_once(':')?;
                         if a.trim().eq_ignore_ascii_case(ag) {
@@ -2014,7 +1956,6 @@ pub fn run() -> Result<()> {
             let approval = cli_approval(&store, &cards, yes)?;
             let mut failed = 0;
             for card in &cards {
-                // Bind each approval to the receipt shown in the summary.
                 let shown = (card.meta.status == TaskStatus::PendingClose)
                     .then_some(card.meta.receipt.as_ref())
                     .flatten();
@@ -2296,7 +2237,6 @@ pub fn run() -> Result<()> {
                         println!("  {DIM}No tasks recorded.{RESET}\n");
                     } else {
                         if term_w >= 105 {
-                            // TIER 1: Full 11-column table for wide displays (>= 105 cols)
                             let title_w = term_w.saturating_sub(84).max(16);
                             let table_w = 82 + title_w;
                             let div_line = "─".repeat(table_w);
@@ -2358,7 +2298,6 @@ pub fn run() -> Result<()> {
                             }
                             println!("  {div_line}");
                         } else if term_w >= 70 {
-                            // TIER 2: Split-screen / Medium table (70..104 cols, ideal for 80-col panes)
                             let title_w = term_w.saturating_sub(48).max(12);
                             let table_w = 46 + title_w;
                             let div_line = "─".repeat(table_w);
@@ -2403,7 +2342,6 @@ pub fn run() -> Result<()> {
                             }
                             println!("  {div_line}");
                         } else {
-                            // TIER 3: Ultra-narrow table (< 70 cols)
                             let title_w = term_w.saturating_sub(26).max(8);
                             let table_w = 24 + title_w;
                             let div_line = "─".repeat(table_w);
@@ -3126,14 +3064,10 @@ fn render_dependency_tree(
     Ok(())
 }
 
-/// Resolve `tk done` targets: the given ids, or every `pending-close` task with `--pending`.
-/// With `--pending`, a global card whose id also exists locally is skipped, because `find_task`
-/// would resolve that id to the local card.
 fn done_targets(store: &TaskStore, ids: &[String], pending: bool) -> Result<Vec<TaskCard>> {
     let mut cards: Vec<TaskCard> = Vec::new();
     for id in ids {
         let card = store.find_task(id)?;
-        // `1`, `tk-1` and `tk-001` are the same task: process it once.
         if !cards.iter().any(|c| c.path == card.path) {
             cards.push(card);
         }
@@ -3170,19 +3104,11 @@ fn done_targets(store: &TaskStore, ids: &[String], pending: bool) -> Result<Vec<
     Ok(cards)
 }
 
-/// Decide how `tk done` may approve. A person must be at an interactive terminal (stdin and
-/// stderr are TTYs), or pass `-y` / `--yes` when `[policy] allow_non_tty_yes = true` is enabled
-/// and no AI agent session environment variables are set; agents, pipes and scripts otherwise get
-/// `Untrusted`, which can only submit for review.
-/// Several tasks are summarised together and confirmed with one answer (or skipped with `-y`).
-/// Limitation: an agent that allocates its own pseudo-terminal passes the TTY check. This is a
-/// workflow harness, not authentication.
 fn cli_approval(store: &TaskStore, cards: &[TaskCard], yes: bool) -> Result<Approval> {
     use std::io::Write;
     if !is_interactive() && !non_tty_yes_allowed(store, yes) {
         return Ok(Approval::Untrusted);
     }
-    // Only cards that would actually close need sign-off; agent-owned work is routed to review.
     let closing: Vec<&TaskCard> = cards
         .iter()
         .filter(|c| {
@@ -3274,8 +3200,6 @@ fn cli_approval(store: &TaskStore, cards: &[TaskCard], yes: bool) -> Result<Appr
     Ok(Approval::Interactive)
 }
 
-/// True when the user explicitly passed `-y` / `--yes`, `[policy] allow_non_tty_yes = true` is
-/// configured (locally or globally), and no AI agent session environment variable is present.
 fn non_tty_yes_allowed(store: &TaskStore, yes: bool) -> bool {
     if !yes || TaskStore::detect_env_session_id().is_some() {
         return false;
@@ -3287,13 +3211,11 @@ fn non_tty_yes_allowed(store: &TaskStore, yes: bool) -> bool {
             .is_some_and(|p| p.config.policy.allow_non_tty_yes)
 }
 
-/// A person is at the keyboard: stdin and stderr are both terminals.
 fn is_interactive() -> bool {
     use std::io::IsTerminal;
     std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
 
-/// Ask a yes/no question on stderr; only `y`/`yes` counts as yes.
 fn confirm(question: &str) -> Result<bool> {
     use std::io::{BufRead, Write};
     let mut err = std::io::stderr();
@@ -3304,8 +3226,6 @@ fn confirm(question: &str) -> Result<bool> {
     Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))
 }
 
-/// Message for `tk done`. Says `Completed` only when the card is actually done.
-/// Agent completions stop at `pending-close` and wait for human sign-off.
 fn done_message(status: &TaskStatus, id: &str, title: &str) -> String {
     let safe_title = crate::store::sanitize_text(title);
     if *status == TaskStatus::Done {
@@ -3339,13 +3259,11 @@ mod tests {
         let msg = done_message(&TaskStatus::Done, "tk-003", "Fix bug");
         assert!(msg.contains("Completed"));
         assert!(!msg.contains("Submitted"));
-        // The daily note is reported only when it is written (CLI-mode boards keep none).
         assert!(!msg.contains("Daily Note"));
     }
 
     #[test]
     fn test_shell_split_handles_quoted_path_with_spaces() {
-        // issue #21 repro: a quoted binary path containing a space, plus trailing args.
         let parts = shell_split(r#""/tmp/bin with spaces/fake-agent" -r my-session-id"#);
         assert_eq!(
             parts,
@@ -3359,7 +3277,6 @@ mod tests {
 
     #[test]
     fn test_shell_split_single_word_unchanged() {
-        // The common case (`claude -c`, `agy --conversation X`) keeps working exactly as before.
         assert_eq!(
             shell_split("claude -c"),
             vec!["claude".to_string(), "-c".to_string()]
@@ -3369,8 +3286,6 @@ mod tests {
 
     #[test]
     fn test_shell_split_handles_escaped_quote_inside_a_quoted_argument() {
-        // sourcery finding: a backslash-escaped quote inside a double-quoted argument must
-        // stay part of that one argument, not end it early.
         let parts = shell_split(r#"claude -r "session \" id""#);
         assert_eq!(
             parts,
@@ -3384,8 +3299,6 @@ mod tests {
 
     #[test]
     fn test_shell_split_handles_unquoted_escaped_space() {
-        // sourcery finding: a bare backslash-escaped space (no quotes at all) must keep both
-        // halves as one argument, not split on the escaped space.
         let parts = shell_split(r"my-agent -r hello\ world");
         assert_eq!(
             parts,
@@ -3399,8 +3312,6 @@ mod tests {
 
     #[test]
     fn test_shell_split_single_quotes_and_metacharacters_stay_literal() {
-        // A session string is agent-supplied and later executed by a human via `tk u`; it must
-        // never be handed to a shell, so `;`/`$()`/backticks stay inert literal argument text.
         let parts = shell_split(r#"hermes -r 'session; rm -rf ~'"#);
         assert_eq!(
             parts,
@@ -3429,14 +3340,12 @@ mod tests {
 
     #[test]
     fn test_cli_parse_review_command() {
-        // `tk r` (dashboard view, no id)
         let cli_dash = Cli::try_parse_from(["tk", "r"]).unwrap();
         match cli_dash.command {
             Some(Commands::Review { ids, .. }) => assert!(ids.is_empty()),
             other => panic!("Expected Review, got {:?}", other),
         }
 
-        // `tk r 1 -n "Ready for review"`
         let cli_sub = Cli::try_parse_from(["tk", "r", "1", "-n", "Ready for review"]).unwrap();
         match cli_sub.command {
             Some(Commands::Review { ids, note, .. }) => {
@@ -3449,7 +3358,6 @@ mod tests {
 
     #[test]
     fn test_cli_parse_tree_and_dep_commands() {
-        // `tk tree`
         let cli_tree = Cli::try_parse_from(["tk", "tree"]).unwrap();
         match cli_tree.command {
             Some(Commands::Tree { id, project }) => {
@@ -3459,7 +3367,6 @@ mod tests {
             other => panic!("Expected Tree, got {:?}", other),
         }
 
-        // `tk dep 2 --needs 1`
         let cli_dep = Cli::try_parse_from(["tk", "dep", "2", "--needs", "1"]).unwrap();
         match cli_dep.command {
             Some(Commands::Dep { id, needs, .. }) => {
@@ -3497,7 +3404,6 @@ mod tests {
         }
     }
 
-    /// RED (Sourcery #22): the same task given twice (or by two aliases) was processed twice.
     #[test]
     fn test_done_targets_dedupes_ids() {
         let tmp = std::env::temp_dir().join(format!("tkmd-lib-dedupe-{}", std::process::id()));

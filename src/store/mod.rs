@@ -37,17 +37,12 @@ pub struct TaskStore {
     pub is_uninitialized_local: bool,
 }
 
-/// Whether [`publish_new_file`] created the file or found one another process created first.
 #[derive(Debug, PartialEq, Eq)]
 enum Published {
     Created,
     AlreadyThere,
 }
 
-/// Create `path` with `contents` unless it already exists, so that a reader never sees it
-/// half-written. On a first run several `tk` processes (parallel agents) can all find no config
-/// and write the default; with a plain `fs::write` another process could read the file after it
-/// was truncated and before it was written, and fail with "missing field `vault_path`".
 fn publish_new_file(path: &Path, contents: &str) -> std::io::Result<Published> {
     use std::io::{ErrorKind, Write};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -55,7 +50,6 @@ fn publish_new_file(path: &Path, contents: &str) -> std::io::Result<Published> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    // Unique per attempt, so two writers never share (and truncate) one temporary file.
     let tmp = path.with_extension(format!(
         "toml.tmp-{}-{}-{}",
         std::process::id(),
@@ -71,14 +65,11 @@ fn publish_new_file(path: &Path, contents: &str) -> std::io::Result<Published> {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    // A hard link publishes the complete file in one step and fails if the target exists.
     let linked = fs::hard_link(&tmp, path);
     let _ = fs::remove_file(&tmp);
     match linked {
         Ok(()) => Ok(Published::Created),
         Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(Published::AlreadyThere),
-        // No hard links here (some network or FAT filesystems): create it in place, still never
-        // replacing an existing file. Readers retry on an empty file to cover the brief gap.
         Err(_) => match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -93,19 +84,11 @@ fn publish_new_file(path: &Path, contents: &str) -> std::io::Result<Published> {
     }
 }
 
-/// Replace an existing file's contents atomically: write a temp file in the same directory,
-/// then rename it over `path`. `rename` replaces the destination in one step, so a concurrent
-/// reader always sees either the complete old file or the complete new one, never the
-/// half-written state a plain `fs::write` (open + truncate + write) can leave behind (issue #22).
 fn rewrite_file_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
-    // Write through a symlink at `path` rather than replacing the link itself: `rename`
-    // repoints whatever directory entry it is given, so without resolving first, a symlinked
-    // config (a common dotfiles setup) would have the symlink replaced by a plain file,
-    // leaving the real target untouched (sourcery: "config symlinks are replaced").
     let real_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
 
     let nanos = std::time::SystemTime::now()
@@ -126,9 +109,6 @@ fn rewrite_file_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    // Carry over the existing file's permissions (e.g. a hardened 0600) instead of letting the
-    // fresh temp file's umask-derived mode win after the rename (sourcery: "private config
-    // becomes readable"). Best effort: a failure here still lets the write through.
     if let Ok(meta) = fs::metadata(&real_path) {
         let _ = fs::set_permissions(&tmp, meta.permissions());
     }
@@ -139,11 +119,6 @@ fn rewrite_file_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
     renamed
 }
 
-/// Any config file name tkmd recognizes (current or legacy), found directly in `root` --
-/// never a parent directory. Used by `init_workspace` to detect a config that already
-/// governs this exact directory before writing a fresh default one over it (issue #13).
-/// Unlike [`config::detect_local_store`], this never walks upward: a parent project's config
-/// is not this project's config, and must not block or be confused with it.
 fn existing_local_config(root: &Path) -> Option<PathBuf> {
     [
         ".tkmd.toml",
@@ -158,8 +133,6 @@ fn existing_local_config(root: &Path) -> Option<PathBuf> {
     .find(|p| p.is_file())
 }
 
-/// Read and parse a config file. An empty file is one another process is still creating
-/// (see [`publish_new_file`]), so wait briefly for its contents before parsing.
 fn read_config_file(path: &Path) -> Result<AppConfig> {
     let mut raw = String::new();
     for _ in 0..50 {
@@ -172,14 +145,8 @@ fn read_config_file(path: &Path) -> Result<AppConfig> {
     toml::from_str(&raw).with_context(|| format!("Invalid tkmd config {:?}", path))
 }
 
-/// The user's home directory for expanding a leading `~/` in a config path: `$HOME` first (also
-/// covers git-bash/MSYS on Windows, where it's often set too), then `%USERPROFILE%` (Windows'
-/// own name for it). Falls back to "." so a missing home dir degrades to "look here" instead of
-/// panicking -- real gap found by this project's own windows-latest CI run (issues #20/#17's
-/// round-7 bug-bash): every `~/...` expansion in this file only ever checked `HOME`, which
-/// Windows does not set by default, so `~/...` config paths silently resolved against "."
-/// instead of the user's actual profile directory.
 pub(crate) fn home_dir() -> String {
+    // Windows uses USERPROFILE when HOME is unset.
     std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_else(|_| ".".to_string())
@@ -210,9 +177,7 @@ impl TaskStore {
                 let _ = fs::create_dir_all(parent);
             }
             match publish_new_file(&cfg_path, &toml::to_string_pretty(&def).unwrap_or_default()) {
-                // Another process created the config first: use it, not our default.
                 Ok(Published::AlreadyThere) => read_config_file(&cfg_path)?,
-                // Best effort: the default also works in memory if the write failed.
                 Ok(Published::Created) | Err(_) => def,
             }
         };
@@ -223,7 +188,6 @@ impl TaskStore {
             &config.policy.agent_session_vars,
             &config.policy.agent_commands,
         );
-        // Check for runtime environment variable override (TASKMD_DIR or TASKMD_PATH)
         if let Ok(env_path) = std::env::var("TASKMD_DIR").or_else(|_| std::env::var("TASKMD_PATH"))
         {
             config.vault_path = env_path;
@@ -262,8 +226,6 @@ impl TaskStore {
         })
     }
 
-    /// Register agent policy (`agent_session_vars` and `agent_commands`) strictly from the
-    /// operator's global user config, never from a repo-local `.tkmd.toml`.
     fn register_global_agent_policy() {
         let cfg_path = Self::config_file_path();
         if cfg_path.exists()
@@ -294,8 +256,6 @@ impl TaskStore {
         let config: AppConfig = if let Some(p) = cfg_file {
             let raw = fs::read_to_string(&p)
                 .with_context(|| format!("Failed reading local config {:?}", p))?;
-            // A board cannot set hooks. Drop its [hooks] table before parsing, so a malformed
-            // one cannot stop the board from loading, and remember it was there to warn.
             let mut table: toml::Table =
                 toml::from_str(&raw).with_context(|| format!("Invalid tkmd config {:?}", p))?;
             let had_hooks = table.remove("hooks").is_some();
@@ -303,8 +263,6 @@ impl TaskStore {
                 .try_into()
                 .with_context(|| format!("Invalid tkmd config {:?}", p))?;
             cfg.hooks.ignored_board_table = had_hooks;
-            // Agent policy is honored only in the global user config, never in a repo-local
-            // board config (prevents secret exfiltration and command hijacking via cloned repos).
             cfg.policy.agent_session_vars.clear();
             cfg.policy.agent_commands.clear();
             cfg
@@ -422,12 +380,6 @@ impl TaskStore {
         Ok(())
     }
 
-    /// Initialize either an Obsidian Vault setup (recommended) or a Standalone CLI setup.
-    ///
-    /// Refuses to run when a config already governs the target, local or global, unless
-    /// `force` is set (issue #13): without this check, a fresh default config silently wins
-    /// over whatever `default_owner`/`hooks`/etc. was already configured there, local or
-    /// machine-wide.
     pub fn init_workspace(
         mode: &str,
         target_path: &str,
@@ -479,7 +431,6 @@ impl TaskStore {
         };
 
         if mode == "obsidian" {
-            // 1. Ensure bases/tasks.base exists
             let base_path = root.join(base_file);
             if let Some(parent) = base_path.parent() {
                 fs::create_dir_all(parent)?;
@@ -580,7 +531,6 @@ views:
                 fs::write(&base_path, base_yaml)?;
             }
 
-            // 2. Safely merge property types into .obsidian/types.json if .obsidian exists
             let obs_dir = root.join(".obsidian");
             if obs_dir.exists() {
                 let types_path = obs_dir.join("types.json");
@@ -762,7 +712,6 @@ views:
         })
     }
 
-    /// Acquire an advisory exclusive lock on a task card to serialize concurrent agent updates.
     pub fn lock_card(path: &Path) -> Result<CardLock> {
         CardLock::acquire_exclusive(path)
     }
@@ -773,7 +722,6 @@ views:
         let yaml = serde_yaml::to_string(&c.meta)?;
         let content = format!("---\n{}---\n\n{}\n", yaml, c.body.trim());
 
-        // POSIX atomic write: write to sibling temp file, then atomic rename
         let target_path = Path::new(&c.path);
         let parent = target_path.parent().unwrap_or_else(|| Path::new("."));
         let file_stem = target_path
@@ -787,7 +735,6 @@ views:
         Ok(())
     }
 
-    /// Record or update an agent session entry on the card (`meta.session_id` + `meta.sessions`).
     pub fn record_session_on_card(card: &mut TaskCard, actor: &str, sid: Option<&str>) {
         let clean_actor = actor.trim().trim_start_matches('@').to_lowercase();
         let clean_sid = sid.map(str::trim).filter(|s| !s.is_empty());
@@ -796,7 +743,6 @@ views:
             card.meta.session_id = Some(s.to_string());
         }
 
-        // Determine which agent CLI owns this session
         let agent = if !is_human(&clean_actor) && clean_actor != "agent" {
             clean_actor
         } else if let Some(s) = clean_sid
@@ -819,7 +765,6 @@ views:
             format!("{}: latest", agent)
         };
 
-        // Update existing entry for the same agent or append a new agent session entry
         let agent_prefix = format!("{}:", agent);
         let prefix_latest = format!("{}: latest", agent);
         if let Some(existing) = card.meta.sessions.iter_mut().find(|e| {
@@ -841,9 +786,6 @@ views:
         }
     }
 
-    /// Synchronize `meta.sessions` and the `## Agent Sessions` Markdown section inside `card.body`
-    /// so a human viewing the `.md` file in Obsidian or `$EDITOR` always sees copy-pasteable
-    /// `resume` and `continue` commands across every agent that touched the task.
     pub fn sync_card_sessions(card: &mut TaskCard) {
         let owner_copy = card.meta.owner.clone();
         let sid_copy = card.meta.session_id.clone();
@@ -903,11 +845,8 @@ views:
         );
     }
 
-    /// Next free id. Counts live cards, archived cards and every id in the event log, so a
-    /// deleted or archived task's id is never handed to a new task.
     pub fn next_id(&self) -> Result<String> {
         let num = |id: &str| id.strip_prefix("tk-").and_then(|n| n.parse::<u32>().ok());
-        // File names carry the id (`tk-NNN-slug.md`), so no card needs to be parsed.
         let mut max_num = Self::max_id_in_dir(&self.tasks_path)
             .max(Self::max_id_in_dir(&self.tasks_path.join("archive")));
         if self.active_scope == ScopeSelection::All
@@ -927,9 +866,6 @@ views:
         Ok(format!("tk-{:03}", max_num + 1))
     }
 
-    /// Auto-detect agent session ID from common environment variables if not explicitly passed.
-    /// Checks extra names registered via global `[policy] agent_session_vars` first (issue #24),
-    /// so an explicitly configured harness takes precedence over built-in variables.
     pub fn detect_env_session_id() -> Option<String> {
         for var in crate::model::extra_agent_session_vars() {
             if let Ok(val) = std::env::var(&var) {
@@ -992,7 +928,6 @@ views:
         if parsed.title.is_empty() {
             bail!("Task title cannot be empty");
         }
-        // Serialize id allocation across processes: without this, racing agents reuse ids.
         fs::create_dir_all(&self.tasks_path)?;
         let _store_lock = Self::lock_card(&self.tasks_path)?;
         let id = self.next_id()?;
@@ -1063,7 +998,6 @@ views:
         if let Some(d) = details
             && !d.trim().is_empty()
         {
-            // Multiline variant: details is free-form, often multi-paragraph, text.
             sections.push_str(&format!("\n{}\n", sanitize_multiline_text(d.trim())));
         }
         if !dod.is_empty() {
@@ -1097,7 +1031,6 @@ views:
         };
         Self::sync_card_sessions(&mut card);
         self.write_card(&card)?;
-        // An unassigned task (`assign_on_claim`) is still created by someone.
         let creator = if card.meta.owner.is_empty() {
             self.config.default_owner.as_str()
         } else {
@@ -1116,8 +1049,6 @@ views:
         Ok(card)
     }
 
-    /// Card files are named `<id>-<slug>.md`, so an id lookup reads one directory listing and
-    /// parses one file instead of every card in the store.
     fn card_by_id_fast(&self, id: &str) -> Option<TaskCard> {
         let prefix = format!("{}-", id.to_lowercase());
         let exact = format!("{}.md", id.to_lowercase());
@@ -1136,7 +1067,6 @@ views:
         None
     }
 
-    /// An archived card (`tasks/archive/<id>-*.md`) here or in the peer store.
     fn find_archived(&self, id: &str) -> Option<TaskCard> {
         let id = normalize_id(id)?;
         let prefix = format!("{}-", id);
@@ -1159,7 +1089,6 @@ views:
         None
     }
 
-    /// Status of a blocker by id: live card, then archive. `None` means no card exists.
     fn blocker_status(&self, id: &str) -> Option<TaskStatus> {
         self.find_task(id)
             .ok()
@@ -1167,7 +1096,6 @@ views:
             .or_else(|| self.find_archived(id).map(|_| TaskStatus::Archived))
     }
 
-    /// Highest `tk-NNN` number among card file names in `dir` (no card parsing).
     fn max_id_in_dir(dir: &Path) -> u32 {
         let Ok(entries) = fs::read_dir(dir) else {
             return 0;
@@ -1184,8 +1112,6 @@ views:
             .unwrap_or(0)
     }
 
-    /// Search only this store for a task matching `query`.
-    /// Returns `Ok(None)` when absent; returns `Err` when a non-id fragment matches multiple cards.
     fn find_task_in_store(&self, query: &str) -> Result<Option<TaskCard>> {
         let q = query.trim().to_lowercase();
         let digits = q.strip_prefix("tk-").unwrap_or(&q);
@@ -1198,7 +1124,6 @@ views:
         }
         let cards = self.list_store_cards()?;
         if let Some(id) = &id_query {
-            // Slow path: a card whose file name no longer starts with its id.
             if let Some(card) = cards
                 .into_iter()
                 .find(|c| c.meta.id.eq_ignore_ascii_case(id))
@@ -1234,9 +1159,6 @@ views:
         Ok(None)
     }
 
-    /// Resolve a task by id (`7`, `tk-7`, `tk-007`) or by a unique fragment of its file name.
-    /// Ids match exactly. A name fragment matching several cards is an error listing them,
-    /// so `tk d smoke` can never close the wrong task.
     pub fn find_task(&self, query: &str) -> Result<TaskCard> {
         if let Some(card) = self.find_task_in_store(query)? {
             return Ok(card);
@@ -1276,8 +1198,6 @@ views:
         )
     }
 
-    /// Claim a task -> `in-progress`.
-    /// Refuses tasks under review or closed, and tasks another owner is working on, unless `force`.
     pub fn claim_task(
         &self,
         query: &str,
@@ -1285,8 +1205,6 @@ views:
         session_id: Option<String>,
         force: bool,
     ) -> Result<TaskCard> {
-        // The graph lock keeps a claim from passing the blocker check while `tk dep` is adding
-        // a new blocker to the same task.
         fs::create_dir_all(&self.tasks_path)?;
         let _graph_lock = Self::lock_card(&self.tasks_path)?;
         let found = self.find_task(query)?;
@@ -1341,10 +1259,7 @@ views:
         };
         card.meta.status = TaskStatus::InProgress;
         card.meta.owner = new_owner.clone();
-        // A new claim starts a new attempt: any earlier review receipt no longer applies.
         card.meta.receipt = None;
-        // Pin the check on a fresh claim only. Re-claiming work already in progress or under
-        // review keeps the original pin, so "edit the script, re-claim" cannot launder a change.
         if !matches!(prev.as_str(), "in-progress" | "pending-close")
             || card.meta.check_pinned_at.is_none()
         {
@@ -1390,8 +1305,6 @@ views:
         Ok(card)
     }
 
-    /// Blockers in `card.blocked_by` that are not done or archived. A blocker whose card cannot
-    /// be found stays blocking (reported as missing): unknown is not the same as done.
     pub(crate) fn open_blockers(&self, card: &TaskCard) -> Result<Vec<String>> {
         if card.meta.blocked_by.is_empty() {
             return Ok(Vec::new());
@@ -1411,17 +1324,12 @@ views:
         Ok(open)
     }
 
-    /// The peer store that owns `card`, when it was found through this store's peer. Lifecycle
-    /// transitions run in the owning store so its cascade and event log see them.
     pub(crate) fn owning_peer(&self, card: &TaskCard) -> Option<&TaskStore> {
         let peer = self.peer.as_deref()?;
         (card.scope != self.scope && Path::new(&card.path).starts_with(&peer.tasks_path))
             .then_some(peer)
     }
 
-    /// Follow-ups for a completed task: the daily-note entry (Obsidian mode) and the user's
-    /// `on_done` hook. The completion is already committed, so a failure here is a warning,
-    /// never an error that skips work after it. Reports go to stderr (stdout is MCP's channel).
     pub(crate) fn note_completion(&self, card: &TaskCard, note: Option<&str>) {
         match self.log_to_daily_note(card, note) {
             Ok(Some(file)) => eprintln!(
@@ -1450,7 +1358,6 @@ views:
         }
     }
 
-    /// A board config that sets `[hooks]` is ignored; say so instead of failing silently.
     fn warn_ignored_board_hooks(&self) {
         if self.scope == CardScope::Local && self.config.hooks.ignored_board_table {
             eprintln!(
@@ -1460,7 +1367,6 @@ views:
         }
     }
 
-    /// Promote `blocked` tasks whose blockers are now all closed. Locks each card it rewrites.
     pub(crate) fn cascade_unblock(
         &self,
         completed_id: &str,
@@ -1468,7 +1374,6 @@ views:
         now_ts: &str,
     ) -> Result<()> {
         let all = self.list_all()?;
-        // One status snapshot for the whole cascade: re-reading every card per dependent is quadratic.
         let open: std::collections::HashSet<String> = all
             .iter()
             .filter(|c| !matches!(c.meta.status, TaskStatus::Done | TaskStatus::Archived))
@@ -1477,7 +1382,6 @@ views:
             .collect();
         let known: std::collections::HashSet<String> =
             all.iter().map(|c| c.meta.id.to_lowercase()).collect();
-        // A blocker with no card stays blocking (unless another store resolves it as closed).
         let still_blocking = |bid: &String| {
             let b = bid.to_lowercase();
             if b == completed_id.to_lowercase() {
@@ -1549,9 +1453,6 @@ views:
         Ok(())
     }
 
-    /// Update properties on a task card (title, priority, owner, due, dod, eval, details).
-    /// `new_details` replaces the text between the `# Title` line and the first `## ` section;
-    /// like a DoD change, new details invalidate a pending review.
     #[allow(dead_code, clippy::too_many_arguments)]
     pub fn update_task(
         &self,
@@ -1577,7 +1478,6 @@ views:
         )
     }
 
-    /// Like [`update_task`], with optional `new_ships_to` (`Some("")` clears it).
     #[allow(clippy::too_many_arguments)]
     pub fn update_task_with_ships_to(
         &self,
@@ -1670,7 +1570,6 @@ views:
                 card.meta.approved_eval = None;
                 changes.push("auto-accept revoked (eval changed)".to_string());
             }
-            // Changing the check invalidates any review built on the old one.
             if card.meta.status == TaskStatus::PendingClose {
                 card.meta.status = TaskStatus::InProgress;
                 card.meta.receipt = None;
@@ -1769,9 +1668,6 @@ views:
         Ok(card)
     }
 
-    /// Append a note to a card's execution log, and nothing else: spec, DoD, eval, owner and
-    /// status are untouched. Lets agents explain drift ("built X instead of Y because ...")
-    /// without editing what they are judged against. Refused on done and archived cards.
     pub fn add_note(
         &self,
         query: &str,
@@ -1805,7 +1701,6 @@ views:
         })
     }
 
-    /// Check or uncheck a 1-based DoD checklist item inside `## Definition of Done (DoD)`.
     pub fn set_dod_item_checked(
         &self,
         query: &str,
@@ -1865,7 +1760,6 @@ views:
                     );
                 }
 
-                // Keep frontmatter `dod` checklist state in sync with the body for review summaries/JSON.
                 if let Some(meta_item) = card.meta.dod.get_mut(index_1based - 1) {
                     let plain = meta_item
                         .trim_start()
@@ -1921,10 +1815,7 @@ views:
         )
     }
 
-    /// Add dependency: `dependent_id` will be blocked by `blocker_ids`.
     pub fn add_dependency(&self, dependent_id: &str, blocker_ids: &[String]) -> Result<TaskCard> {
-        // One graph-wide lock: validation and every card write happen as one transaction, so
-        // concurrent edges cannot each pass against the same old graph and form a cycle.
         fs::create_dir_all(&self.tasks_path)?;
         let _graph_lock = Self::lock_card(&self.tasks_path)?;
         let found = self.find_task(dependent_id)?;
@@ -1940,8 +1831,6 @@ views:
             blockers.push(blocker);
         }
 
-        // Refuse edges that would close a cycle: walk each blocker's own dependencies, loading
-        // only the cards on the path (not the whole store).
         let mut deps_of: std::collections::HashMap<String, Vec<String>> =
             std::collections::HashMap::new();
         let target = found.meta.id.to_lowercase();
@@ -1977,7 +1866,6 @@ views:
             }
         }
 
-        // Update each blocker's `blocks` array under its own lock (one card locked at a time).
         for blocker in &blockers {
             let _lock = Self::lock_card(Path::new(&blocker.path))?;
             let mut blocker_card = Self::read_card(Path::new(&blocker.path))?;
@@ -2026,8 +1914,6 @@ views:
         Ok(dep_card)
     }
 
-    /// Append the completion to today's daily note. Returns the note's path when the card is
-    /// in it (written now, or already there), and `None` when this store keeps no daily notes.
     fn log_to_daily_note(&self, card: &TaskCard, note: Option<&str>) -> Result<Option<PathBuf>> {
         if card.scope == CardScope::Global
             && self.scope != CardScope::Global
@@ -2062,7 +1948,6 @@ views:
             .and_then(|s| s.to_str())
             .unwrap_or(&card.meta.id);
 
-        // Only this card's own entry counts, not its id or stem inside other text.
         if raw.contains(&format!("[[tasks/{stem}|")) {
             return Ok(Some(daily_file));
         }
@@ -2103,7 +1988,6 @@ views:
         Ok(Some(daily_file))
     }
 
-    /// Fuzzy search across all task cards (`id`, `title`, `owner`, `project`, `tags`, `dod`, `session_id`, `body`).
     pub fn fuzzy_search(&self, query: &str) -> Result<Vec<TaskCard>> {
         let cards = self.list_all()?;
         let q = query.trim();
@@ -2123,7 +2007,6 @@ views:
                     c.meta.session_id.as_deref().unwrap_or(""),
                     c.body
                 );
-                // Give a 2x bonus if the match occurs in the primary header (id/title/owner/project/tags)
                 let header = format!(
                     "{} {} @{} {} {}",
                     c.meta.id,
@@ -2133,7 +2016,6 @@ views:
                     c.meta.tags.join(" ")
                 );
                 let score = fuzzy_score(&header, q).map(|s| s * 2 + 50).or_else(|| {
-                    // In full markdown body, require exact substring match for each token
                     let body_lower = searchable.to_lowercase();
                     let mut body_score = 0i64;
                     for tok in q.split_whitespace() {
@@ -2152,15 +2034,12 @@ views:
         Ok(scored.into_iter().map(|(_, c)| c).collect())
     }
 
-    /// Archive completed tasks: moves `done` tasks to `tasks/archive/` and sets `status: archived`.
-    /// Preserves full `.events.jsonl` history so DuckDB / `tk st` metrics are 100% intact.
     #[allow(dead_code)]
     pub fn archive_tasks(&self, id_filter: Option<&str>) -> Result<Vec<String>> {
         let ids: Vec<String> = id_filter.into_iter().map(str::to_string).collect();
         self.archive_many(&ids)
     }
 
-    /// Archive completed tasks matching `ids` (or all `done` tasks when `ids` is empty).
     pub fn archive_many(&self, ids: &[String]) -> Result<Vec<String>> {
         let archive_dir = self.tasks_path.join("archive");
         fs::create_dir_all(&archive_dir)?;
@@ -2212,14 +2091,12 @@ views:
         Ok(archived)
     }
 
-    /// Prune completed/archived task notes: deletes `.md` cards from disk while keeping `.events.jsonl` database completely intact!
     #[allow(dead_code)]
     pub fn prune_tasks(&self, id_filter: Option<&str>) -> Result<Vec<String>> {
         let ids: Vec<String> = id_filter.into_iter().map(str::to_string).collect();
         self.prune_many(&ids)
     }
 
-    /// Prune completed/archived task notes matching `ids` (or all completed/archived when `ids` is empty).
     pub fn prune_many(&self, ids: &[String]) -> Result<Vec<String>> {
         let wanted: Vec<String> = ids
             .iter()
@@ -2265,7 +2142,6 @@ views:
         Ok(pruned)
     }
 
-    /// Cards in `tasks/archive/` (and the peer's archive under `-A`). `list_all` covers only live cards.
     fn list_archived_cards(&self) -> Vec<TaskCard> {
         let mut dirs = vec![self.tasks_path.join("archive")];
         if self.active_scope == ScopeSelection::All
@@ -2288,7 +2164,6 @@ views:
         cards
     }
 
-    /// Remove any legacy `.tk-*.lock` files in `tasks/` and `tasks/archive/` whose `.md` card is gone.
     pub fn sweep_orphan_locks(&self) {
         for dir in [self.tasks_path.clone(), self.tasks_path.join("archive")] {
             let Ok(entries) = fs::read_dir(&dir) else {
@@ -2310,8 +2185,6 @@ views:
     }
 }
 
-/// Fast native Rust fuzzy-matcher (supports space-separated tokens, exact substring bonus,
-/// word-boundary acronym jumps, and tight character proximity).
 pub fn fuzzy_score(text: &str, query: &str) -> Option<i64> {
     let text_lower = text.to_lowercase();
     let mut total_score = 0i64;
@@ -2321,13 +2194,10 @@ pub fn fuzzy_score(text: &str, query: &str) -> Option<i64> {
         if pat.is_empty() {
             continue;
         }
-        // Fast path: exact substring match gets a massive bonus
         if let Some(pos) = text_lower.find(&pat) {
             total_score += 200 - (pos.min(100) as i64);
             continue;
         }
-        // Subsequence fuzzy match (e.g. "embscf" matches "EMBA Supply Chain formulas"):
-        // Non-consecutive jumps must land on a word boundary or within 3 chars of the previous match.
         let t_chars: Vec<char> = text_lower.chars().collect();
         let p_chars: Vec<char> = pat.chars().collect();
         let mut t_idx = 0usize;
@@ -2362,7 +2232,7 @@ pub fn fuzzy_score(text: &str, query: &str) -> Option<i64> {
             t_idx += 1;
         }
         if p_idx < p_chars.len() {
-            return None; // Token did not match as tight/boundary subsequence
+            return None;
         }
         total_score += token_score;
     }
@@ -2370,15 +2240,9 @@ pub fn fuzzy_score(text: &str, query: &str) -> Option<i64> {
     Some(total_score)
 }
 
-/// Replace a card body's details: the text after the `# Title` line and before the first
-/// `## ` section. Empty `details` removes the text. Sections and the log are kept as they are.
-/// Longest note `add_note` accepts, in characters.
 pub const MAX_NOTE_CHARS: usize = 2000;
-/// Execution-log prefix that marks a note line.
 const NOTE_MARKER: &str = "Note by ";
 
-/// Notes added since the card was last claimed (all notes if it was never claimed), as
-/// `` `timestamp`: Note by `actor`: text `` lines, oldest first.
 pub fn notes_since_claim(card: &TaskCard) -> Vec<String> {
     let lines: Vec<&str> = card.body.lines().collect();
     let start = lines
@@ -2459,20 +2323,10 @@ pub(crate) fn replace_details(body: &str, details: &str) -> String {
     out
 }
 
-/// Strip control bytes (C0, C1, and DEL) from user-supplied text before it is stored.
-/// A task's title/owner/note is plain free text that other agents or humans write over MCP
-/// or the CLI, then later render raw to a terminal (`tk ls`/`tk show`/`tk h`); without this, a
-/// raw ESC/BEL pair in that text becomes a live ANSI/OSC sequence (window-title rewrite,
-/// clipboard write, ...) in whoever runs those commands next. `char::is_control()` covers every
-/// byte this needs to remove and keeps every printable character, including non-ASCII, intact.
 pub fn sanitize_text(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).collect()
 }
 
-/// Like [`sanitize_text`], but keeps `\n`/`\r`/`\t`: for text that is legitimately multi-line
-/// (a whole card body) where only the dangerous bytes — ESC, BEL, other C0/C1 controls — need
-/// to go, not the line structure itself. Stripping `\n` here would collapse a card's details,
-/// DoD list, and log lines into one unreadable line.
 pub fn sanitize_multiline_text(s: &str) -> String {
     s.chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
@@ -2500,14 +2354,12 @@ pub fn slugify(title: &str) -> String {
         .to_string()
 }
 
-/// `7`, `tk-7`, `TK-007` -> `tk-007`; `None` for anything that is not an id.
 pub(crate) fn normalize_id(query: &str) -> Option<String> {
     let q = query.trim().to_lowercase();
     let digits = q.strip_prefix("tk-").unwrap_or(&q);
     digits.parse::<u32>().ok().map(|n| format!("tk-{:03}", n))
 }
 
-/// Report an unreadable card once per process on stderr (never stdout, which MCP uses).
 fn warn_unreadable_card(path: &Path, err: &anyhow::Error) {
     use std::sync::{Mutex, OnceLock};
     static SEEN: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();

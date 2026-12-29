@@ -1,6 +1,3 @@
-//! Scale probe: how each agent-facing command behaves on a large store.
-//! Opt-in and slow: `cargo test --release --test scale -- --ignored --nocapture`.
-
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};

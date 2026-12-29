@@ -60,10 +60,6 @@ impl TaskStore {
         Ok(events)
     }
 
-    /// Read all telemetry events from `tasks/.events.jsonl`.
-    /// Cards whose state the event log does not explain: `done` with no completion event, or an
-    /// auto-accept approval with no `eval-approved` event. tkmd cannot stop an agent that writes
-    /// the store directly; this is how such edits get noticed. Empty means consistent.
     pub fn integrity_report(&self) -> Result<Vec<String>> {
         let events = Self::read_events_from_path(&self.tasks_path)?;
         let mut issues = Vec::new();
@@ -109,7 +105,6 @@ impl TaskStore {
                 ));
             }
         }
-        // Archived cards were done when archived: that completion must be on record too.
         let archive = self.tasks_path.join("archive");
         for entry in fs::read_dir(&archive).into_iter().flatten().flatten() {
             if entry.path().extension().is_some_and(|x| x == "md")

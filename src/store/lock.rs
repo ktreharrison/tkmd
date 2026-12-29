@@ -7,17 +7,13 @@ unsafe extern "C" {
     fn flock(fd: i32, operation: i32) -> i32;
 }
 
-/// Advisory exclusive lock on a card. The lock lives as long as this value: on Unix the
-/// `File` must stay open because closing the descriptor releases `flock`; on non-Unix it is
-/// backed by the standard library's cross-platform file lock (`File::lock` / `File::unlock`,
-/// resolving to `LockFileEx` on Windows).
+#[must_use = "dropping CardLock releases the lock immediately"]
 pub struct CardLock {
     file: std::fs::File,
     lock_path: PathBuf,
 }
 
 impl CardLock {
-    /// Hidden sibling (`.tk-001-x.lock`) so lock files stay out of Obsidian and `ls`.
     pub fn lock_path_for(path: &Path) -> PathBuf {
         if path.is_file() || path.extension().is_some() {
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("card");
@@ -37,7 +33,6 @@ impl CardLock {
         const LOCK_UN: i32 = 8;
         const MAX_RETRIES: usize = 1024;
 
-        // Hidden sibling (`.tk-001-x.lock`) so lock files stay out of Obsidian and `ls`.
         let lock_path = Self::lock_path_for(path);
 
         for attempt in 0..MAX_RETRIES {
@@ -55,8 +50,6 @@ impl CardLock {
                 bail!("Failed to acquire exclusive lock on {:?}", lock_path);
             }
 
-            // Verify that the locked descriptor still matches the path on disk
-            // (a prior holder unlinks `lock_path` inside `LOCK_EX` right before `LOCK_UN`).
             if let (Ok(fd_meta), Ok(path_meta)) = (file.metadata(), std::fs::metadata(&lock_path))
                 && fd_meta.dev() == path_meta.dev()
                 && fd_meta.ino() == path_meta.ino()
@@ -84,7 +77,6 @@ impl Drop for CardLock {
         use std::os::unix::io::AsRawFd;
         const LOCK_UN: i32 = 8;
 
-        // Unlink while still holding `LOCK_EX` so 0-byte `.lock` files never accumulate in `tasks/`.
         if let (Ok(fd_meta), Ok(path_meta)) =
             (self.file.metadata(), std::fs::metadata(&self.lock_path))
             && fd_meta.dev() == path_meta.dev()
@@ -100,21 +92,6 @@ impl Drop for CardLock {
 
 #[cfg(not(unix))]
 impl CardLock {
-    /// Unlike the Unix lock, this needs no post-lock identity check (dev/ino there; two
-    /// stable-API attempts here -- a content token, then `creation_time()` -- each broke
-    /// against a different real Windows constraint, both found on windows-latest CI: an
-    /// exclusive `LockFileEx` denies *other handles* read access to the locked range, so a
-    /// second handle can't verify by content; and Windows file timestamps don't tick fast
-    /// enough to tell two generations created within the same instant apart, which is
-    /// exactly what high-contention `add` does to the store-level lock).
-    ///
-    /// Sidesteps identity entirely: `create_new` is atomic on every platform Rust supports
-    /// (`CREATE_NEW` on Windows) -- succeeding means no one else can hold any reference to
-    /// *this* file, so there is nothing to verify. Failing (`AlreadyExists`) means a live
-    /// generation is held by someone else; open it and `lock()` it purely to block
-    /// efficiently until it's released, then retry `create_new` from the top rather than
-    /// trusting that (now unlocked, possibly already-deleted) file -- the lock there is a
-    /// wake-up signal, never permission to proceed.
     pub fn acquire_exclusive(path: &Path) -> Result<Self> {
         let lock_path = Self::lock_path_for(path);
         let mut perm_denied_retries = 0usize;
@@ -147,10 +124,7 @@ impl CardLock {
                     if e.kind() == std::io::ErrorKind::PermissionDenied
                         && perm_denied_retries < 200 =>
                 {
-                    // On Windows, `remove_file` while another waiter still holds the handle open
-                    // leaves the path briefly delete-pending, causing `create_new` to fail with
-                    // `ERROR_ACCESS_DENIED` (os error 5) instead of `AlreadyExists`. Retry briefly
-                    // with a cap so genuine directory permission errors still fail promptly.
+                    // Windows leaves recently unlinked lock files briefly delete-pending (PermissionDenied).
                     perm_denied_retries += 1;
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
@@ -168,10 +142,6 @@ impl CardLock {
 #[cfg(not(unix))]
 impl Drop for CardLock {
     fn drop(&mut self) {
-        // Safe unconditionally, unlike the Unix lock's verify-then-delete: `self.file` came
-        // from `create_new` succeeding, so nothing else can hold a reference to this exact
-        // generation (see `acquire_exclusive`). Delete while still holding the lock so
-        // 0-byte `.lock` files never accumulate in `tasks/`.
         let _ = std::fs::remove_file(&self.lock_path);
         let _ = self.file.unlock();
     }
