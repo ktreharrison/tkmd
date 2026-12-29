@@ -4,6 +4,8 @@ This document describes the architecture and design of `tkmd`.
 `tkmd` is a single-binary program management engine and AI agent governance system.
 It stores tasks in local Markdown files.
 
+> **TL;DR (Architecture in 5 seconds):** Tasks live as plain `.md` files with YAML frontmatter plus an append-only `.events.jsonl` ledger. Cross-platform file locks (`flock` on Unix, `LockFileEx` via `File::lock` on Windows) serialize concurrent writers with zero daemons. Agents work via CLI or stdio MCP, pass automated `eval` checks, and stop at `pending-close` until human sign-off (`tk d`) or a pre-approved check (`tk auto`) closes the card.
+
 ---
 
 ## 1. Problem Description
@@ -137,11 +139,19 @@ Who is calling does not come from the `--actor` name. Approval is decided by how
 
 ```toml
 [policy]
-require_eval = true         # no-eval tasks cannot reach pending-close
-eval_timeout_secs = 600     # kill a hung eval (and its children); 0 = no limit
-allow_non_tty_yes = false   # allow `tk d -y` / `tk auto -y` in Raycast/Obsidian when no agent env vars exist
-assign_on_claim = false     # leave new tasks unassigned unless `@owner` is given; `tk c` assigns them
+require_eval = true            # no-eval tasks cannot reach pending-close
+eval_timeout_secs = 600        # kill a hung eval (and its children); 0 = no limit
+allow_non_tty_yes = false      # allow `tk d -y` / `tk auto -y` in Raycast/Obsidian when no agent env vars exist
+assign_on_claim = false        # leave new tasks unassigned unless `@owner` is given; `tk c` assigns them
+stale_eval_days = 7            # warn at sign-off when a receipt is at least N days old; 0 disables
+agent_session_vars = []        # extra agent-session env vars (global config only)
+
+# [policy.agent_commands.my-agent]   # custom resume/continue templates (global config only)
+# continue_cmd = "my-agent -c"
+# resume_cmd = "my-agent --resume {sid}"
 ```
+
+Like `[hooks]`, `agent_session_vars` and `agent_commands` are honored only in the user's global config (`~/.config/tkmd/config.toml`), never in a repo-local `.tkmd.toml`, so a cloned repository cannot persist secret env var values into task cards or hijack `tk u` commands.
 
 #### Hooks: run a command after sign-off
 
@@ -170,7 +180,7 @@ mkdir -p ~/.local/state/tkmd && cat >> ~/.local/state/tkmd/done-queue.jsonl
 
 Because the first claim pins the check, run `tk eval --dry-run <id>` before `tk c`. It runs the shell's syntax check on the eval and on any script the eval runs, checks that programs, scripts and absolute `cd` targets exist, and lists the files the claim will pin. It runs nothing and writes no card, receipt or event.
 
-Concurrent agents are serialized with an advisory `flock` per card on Unix, plus a store-wide lock for id allocation and dependency edits. On Windows the locks are no-ops.
+Concurrent agents are serialized with an advisory `flock` per card on Unix, plus a store-wide lock for id allocation and dependency edits. On Windows, `CardLock` uses `File::lock` (`LockFileEx`) with atomic `create_new` and transient delete-pending retry.
 
 #### Trust model
 
@@ -187,7 +197,7 @@ tkmd protects against agents that are sloppy or over-eager but work through `tk`
 | Pass another agent's name to `--owner`/`--actor`, or `force` through MCP | No | The event log records it |
 | Change a gitignored file the eval depends on | No | No: the snapshot covers tracked and untracked, not ignored, files |
 
-Multi-file updates (a card plus its event, or both ends of a dependency) are not atomic: a crash between the writes can leave them out of step. `tk doctor` reports the cases it can see. Windows has no process-group kill, so an eval's background children can outlive its timeout there.
+Multi-file updates (a card plus its event, or both ends of a dependency) are not atomic: a crash between the writes can leave them out of step. `tk doctor` reports the cases it can see. On Windows, timed-out evals kill their process tree via `taskkill /T /F /PID`.
 
 For adversarial settings, take the store out of the agent's reach: give agents MCP only, and run `tk mcp` as a separate OS user (or in a sandbox) that owns the task directory, so the agent cannot write cards or events. Approve with `tk auto` only evals the agent cannot change, such as a CI job or a test suite outside its working tree.
 
@@ -294,7 +304,8 @@ Primary MCP tools:
 - `task_claim`: Assign an agent and record a session ID.
 - `task_eval`: Run automated shell test commands.
 - `task_submit_review`: Move a task to `pending-close` with notes and artifact links.
-- `task_note`: Append a note to a task's execution log (for example, why the work differs from the spec). It cannot change the spec, DoD, eval, owner or status; `tk d` shows notes added since the claim. This is the only write an agent has on a card's content: MCP has no update tool, so an agent cannot edit what it is judged against.
+- `task_note`: Append a note to a task's execution log (for example, why the work differs from the spec). It cannot change the spec, DoD, eval, owner or status; `tk d` shows notes added since the claim.
+- `task_dod_check`: Check or uncheck an individual Definition of Done item by 1-based index (mirrors `tk dod <id> <index> [--uncheck]`).
 - `task_list` returns compact summaries (no body) unless `detail: "full"`; `limit` caps the count. `task_get` returns one full card.
 - `task_cpm`: Return project duration, critical path sequence, and task buffers.
 
