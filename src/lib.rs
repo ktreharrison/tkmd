@@ -213,7 +213,7 @@ enum Commands {
         #[arg(long)]
         accept_changed_eval: bool,
         /// Who is asking to close the task (default: your configured owner).
-        /// Must match the current owner; approval requires an interactive terminal.
+        /// Must match the current owner; approval requires a terminal (or -y with allow_non_tty_yes).
         #[arg(short, long)]
         actor: Option<String>,
         /// Optional completion note or [[wikilink]]
@@ -434,29 +434,43 @@ enum Commands {
         #[arg(short = 'y', long = "yes")]
         yes: bool,
     },
+    /// Archive completed tasks: moves done task .md cards into tasks/archive/ (preserves .events.jsonl DB)
     Archive {
+        /// Optional specific Task ID(s) to archive (e.g. `tk archive 1 2 3`, or omit to archive all done tasks)
         #[arg(value_delimiter = ',')]
         ids: Vec<String>,
     },
+    /// Prune completed/archived tasks: removes task .md cards from active disk (preserves .events.jsonl DB for telemetry)
     Prune {
+        /// Optional specific Task ID(s) to prune (e.g. `tk prune 1 2 3 -f`, or omit to prune all done/archived tasks)
         #[arg(value_delimiter = ',')]
         ids: Vec<String>,
+        /// Confirm pruning without interactive prompt
         #[arg(short, long)]
         force: bool,
     },
+    /// Agent lifecycle hook (`tk hook status` for SessionStart, `tk hook stop` for Stop/PreToolUse)
     Hook {
+        /// Hook event: `status` (injects active tasks) or `stop` (verifies in-progress tasks are reviewed)
         #[arg(default_value = "status")]
         event: String,
+        /// Optional agent owner name (e.g. claude, codex, hermes, pi)
         #[arg(short, long)]
         owner: Option<String>,
     },
+    /// Export tasks in standard todo.txt format
     Export,
+    /// Run the stdio Model Context Protocol (MCP) server for AI agents
     Mcp,
+    /// Display brand banner and program metadata
     Banner,
+    /// Generate shell auto-completion script for zsh, bash, fish, powershell, or elvish (alias: `completion`)
     #[command(visible_alias = "completion")]
     Completions {
+        /// Shell to generate completions for
         #[arg(value_enum)]
         shell: clap_complete::Shell,
+        /// Target binary name (defaults to "tkmd", also supports "tk")
         #[arg(short, long, default_value = "tkmd")]
         bin: String,
     },
