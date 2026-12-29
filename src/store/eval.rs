@@ -5,12 +5,9 @@ use chrono::Local;
 use std::path::Path;
 use std::process::Command;
 
-/// Most bytes kept from each of an eval's stdout and stderr; the rest is drained and dropped.
 const EVAL_CAPTURE_LIMIT: usize = 1 << 20;
-/// After the eval's shell exits, how long background children may keep its output open.
 const EVAL_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// A task has an eval only if its command is non-blank (`eval: ""` is no eval at all).
 pub(crate) fn has_eval(card: &TaskCard) -> bool {
     card.meta
         .eval
@@ -18,25 +15,14 @@ pub(crate) fn has_eval(card: &TaskCard) -> bool {
         .is_some_and(|e| !e.trim().is_empty())
 }
 
-/// What to do with processes a command leaves running after its shell exits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Stragglers {
-    /// Evals: the deadline covers the whole process group, and without a deadline the group is
-    /// killed shortly after the shell exits, so a check cannot leave work running.
     Kill,
-    /// Hooks: once the shell exits, stop waiting and leave its background work running
-    /// (`curl ... &`). The timeout applies only while the shell itself runs.
     Leave,
 }
 
-/// How long to wait for output threads after the command is finished or killed. A process that
-/// escaped the group (`setsid`) can hold a pipe open; we stop waiting instead of hanging.
 const DRAIN_JOIN_LIMIT: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// Run a command, killing it and every process it started if it outlives `timeout`.
-/// The deadline covers the whole process group and output collection, not just the shell:
-/// a background child that keeps stdout open cannot stretch the eval past its timeout.
-/// Returns `Ok(None)` on timeout. Output is drained on threads and capped per stream.
 pub(crate) fn run_with_timeout(
     cmd: Command,
     timeout: Option<std::time::Duration>,
@@ -44,9 +30,6 @@ pub(crate) fn run_with_timeout(
     run_with_timeout_input(cmd, timeout, None, Stragglers::Kill)
 }
 
-/// [`run_with_timeout`], writing `input` to the command's stdin (stdin is empty when `None`),
-/// with a choice of what happens to processes left behind by the shell.
-/// The input is written on its own thread, so a command that never reads it cannot block us.
 pub(crate) fn run_with_timeout_input(
     mut cmd: Command,
     timeout: Option<std::time::Duration>,
@@ -70,14 +53,11 @@ pub(crate) fn run_with_timeout_input(
     .stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
     if let (Some(bytes), Some(mut stdin)) = (input, child.stdin.take()) {
-        // A broken pipe just means the command did not read its input.
         std::thread::spawn(move || {
             let _ = stdin.write_all(&bytes);
         });
     }
     type Sink = Arc<Mutex<Vec<u8>>>;
-    // Output goes into shared buffers, so we can read what arrived without joining a thread
-    // that may still be blocked on a pipe held open by an escaped process.
     fn drain(pipe: Option<Box<dyn Read + Send>>) -> (Sink, std::thread::JoinHandle<()>) {
         let sink: Sink = Arc::default();
         let kept = Arc::clone(&sink);
@@ -124,7 +104,6 @@ pub(crate) fn run_with_timeout_input(
         }
         let grace_over = exited_at.is_some_and(|t| t.elapsed() >= EVAL_DRAIN_GRACE);
         if stragglers == Stragglers::Leave && status.is_some() {
-            // The shell is done; whatever it left in the background keeps running.
             if grace_over || timeout.is_some_and(|t| start.elapsed() >= t) {
                 break false;
             }
@@ -132,7 +111,6 @@ pub(crate) fn run_with_timeout_input(
             if timeout.is_some_and(|t| start.elapsed() >= t) {
                 break true;
             }
-            // No timeout configured: still stop background children that outlive the shell.
             if timeout.is_none() && grace_over {
                 kill_process_tree(&mut child);
                 break false;
@@ -170,13 +148,11 @@ fn kill_process_tree(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
         const SIGKILL: i32 = 9;
-        // The child leads its own process group, so -pid reaches everything it spawned.
         // SAFETY: `kill` does not dereference pointers; negative PID targets the child's process group created via `process_group(0)`.
         unsafe { kill(-(child.id() as i32), SIGKILL) };
     }
     #[cfg(windows)]
     {
-        // `/T` ends the whole tree; `child.kill()` alone would leave grandchildren running.
         let _ = Command::new("taskkill")
             .args(["/T", "/F", "/PID", &child.id().to_string()])
             .stdout(std::process::Stdio::null())
@@ -186,7 +162,6 @@ fn kill_process_tree(child: &mut std::process::Child) {
     let _ = child.kill();
 }
 
-/// The shell evals run under: `$SHELL` when it exists, else bash, zsh, then `sh`.
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn eval_shell() -> String {
     if let Ok(s) = std::env::var("SHELL")
@@ -203,23 +178,18 @@ pub(crate) fn eval_shell() -> String {
     }
 }
 
-/// Shell builtins and keywords a dry-run treats as always available.
 const SHELL_BUILTINS: &[&str] = &[
     "!", ".", ":", "[", "[[", "alias", "cd", "command", "echo", "eval", "exec", "exit", "export",
     "false", "if", "printf", "pwd", "read", "set", "shift", "source", "test", "then", "time",
     "true", "type", "ulimit", "umask", "unset", "while", "for", "case",
 ];
 
-/// Shells whose first argument is a script file the eval depends on.
 const SCRIPT_RUNNERS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh"];
 
-/// What `tk eval --dry-run` found about a task's check without running it.
 #[derive(Debug)]
 pub struct EvalDryRun {
     pub card: TaskCard,
-    /// Defects that would make the check fail for reasons unrelated to the work.
     pub problems: Vec<String>,
-    /// Facts worth knowing before claiming (pinned files, no eval, a changed check).
     pub notes: Vec<String>,
 }
 
@@ -229,8 +199,6 @@ impl EvalDryRun {
     }
 }
 
-/// Split a command line into simple-command segments on `&&`, `||`, `;`, `|` and newlines.
-/// Quote-aware enough for checks: separators inside single or double quotes are kept.
 fn command_segments(cmd: &str) -> Vec<Vec<String>> {
     let mut segments = Vec::new();
     let mut words: Vec<String> = Vec::new();
@@ -254,7 +222,6 @@ fn command_segments(cmd: &str) -> Vec<Vec<String>> {
         match c {
             '\'' | '"' => quote = Some(c),
             ' ' | '\t' => flush_word(&mut word, &mut words),
-            // Redirections such as `2>&1`, `>&2` and `&>file` stay one word.
             '&' if word.ends_with('>') || word.ends_with('<') || chars.peek() == Some(&'>') => {
                 word.push(c)
             }
@@ -282,7 +249,6 @@ pub(crate) fn command_segments_for_test(cmd: &str) -> Vec<Vec<String>> {
     command_segments(cmd)
 }
 
-/// The program a segment runs, skipping leading `VAR=value` assignments and `!`.
 fn segment_program(words: &[String]) -> Option<(usize, &str)> {
     words.iter().enumerate().find_map(|(i, w)| {
         let is_assignment = w.split_once('=').is_some_and(|(k, _)| {
@@ -292,7 +258,6 @@ fn segment_program(words: &[String]) -> Option<(usize, &str)> {
     })
 }
 
-/// True when `program` is a builtin, an existing path (relative to `root`), or on `PATH`.
 fn program_exists(program: &str, root: &Path) -> bool {
     if SHELL_BUILTINS.contains(&program) || program.contains('$') {
         return true;
@@ -309,9 +274,6 @@ fn program_exists(program: &str, root: &Path) -> bool {
         .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
 }
 
-/// Dry-run checks on shell text: absolute `cd` targets exist, programs exist, and scripts run by
-/// `sh`/`bash`/... exist and parse. Scripts are checked one level deep with `in_script` set, which
-/// also skips functions the script defines and reports problems against the script's name.
 fn check_commands(text: &str, root: &Path, in_script: Option<&str>, problems: &mut Vec<String>) {
     let mut functions = std::collections::HashSet::new();
     let mut code = String::new();
@@ -408,9 +370,6 @@ fn check_commands(text: &str, root: &Path, in_script: Option<&str>, problems: &m
 }
 
 impl TaskStore {
-    /// Check a task's eval without running it: shell syntax, that the programs and scripts it
-    /// names exist, and that absolute `cd` targets exist. Read-only: no lock, write, pin,
-    /// receipt or event. Meant for just before `tk c`, since the first claim pins the check.
     pub fn dry_run_eval(&self, query: &str) -> Result<EvalDryRun> {
         let card = self.find_task(query)?;
         let mut problems = Vec::new();
@@ -475,7 +434,6 @@ impl TaskStore {
         })
     }
 
-    /// Runs the task's `eval` shell command (if configured) and records pass/fail on the card.
     pub fn run_eval(&self, query: &str, actor: &str) -> Result<(TaskCard, bool, String)> {
         let found = self.find_task(query)?;
         let _lock = Self::lock_card(Path::new(&found.path))?;
@@ -497,7 +455,6 @@ impl TaskStore {
         Ok((card, passed, output))
     }
 
-    /// Evaluate a card the caller has already locked and re-read. Mutates the card; does not write it.
     pub(crate) fn eval_card(&self, card: &mut TaskCard, actor: &str) -> Result<(bool, String)> {
         let now_ts = Local::now().format("%Y-%m-%d %H:%M").to_string();
 

@@ -1,7 +1,3 @@
-//! Process-level stress tests: many real `tk` processes racing on one store, the way several
-//! agents sharing a vault do. Each test gets an isolated HOME and vault, and stdin is never a
-//! terminal, so every process is an untrusted (agent) caller.
-
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
@@ -72,7 +68,6 @@ impl Sandbox {
         String::from_utf8_lossy(&out.stdout).to_string()
     }
 
-    /// Run `n` copies of a command at once (all spawned before any is awaited).
     fn race(&self, n: usize, args_for: impl Fn(usize) -> Vec<String>) -> Vec<Output> {
         let children: Vec<_> = (0..n)
             .map(|i| {
@@ -128,7 +123,6 @@ impl Drop for Sandbox {
     }
 }
 
-/// The `blocked_by` list from a card's frontmatter.
 fn blocked_by(card: &str) -> Vec<String> {
     let fm = card.split("\n---").next().unwrap_or("");
     let mut out = Vec::new();
@@ -155,7 +149,6 @@ fn assert_valid_card(s: &str) {
     );
 }
 
-/// RED (predicted): `next_id` scans and writes without a store lock, so racing adds reuse ids.
 #[test]
 fn concurrent_adds_get_unique_ids() {
     let sb = Sandbox::new("adds");
@@ -313,10 +306,8 @@ fn non_tty_yes_policy_allows_human_runners_and_blocks_agent_env() {
         .replace("allow_non_tty_yes = false", "allow_non_tty_yes = true");
     std::fs::write(&cfg, text).unwrap();
 
-    // Without `-y`, non-TTY still cannot close.
     assert!(!sb.tk(&["d", "1"]).status.success());
 
-    // Even with `-y` and `allow_non_tty_yes = true`, an agent session env var blocks sign-off.
     let mut agent_cmd = sb.cmd(&["d", "1", "-y"]);
     agent_cmd.env("CLAUDE_SESSION_ID", "agent-session-123");
     let agent_out = agent_cmd.output().unwrap();
@@ -329,9 +320,6 @@ fn non_tty_yes_policy_allows_human_runners_and_blocks_agent_env() {
         Some("pending-close")
     );
 
-    // Issue #24: a harness not on the original fixed list (here, Kiro Crew's own
-    // `KIRO_SESSION_ID`) must be recognized too, not silently fall through to the human-runner
-    // branch below.
     let mut kiro_cmd = sb.cmd(&["d", "1", "-y"]);
     kiro_cmd.env("KIRO_SESSION_ID", "sess-abc123");
     let kiro_out = kiro_cmd.output().unwrap();
@@ -344,7 +332,6 @@ fn non_tty_yes_policy_allows_human_runners_and_blocks_agent_env() {
         Some("pending-close")
     );
 
-    // Clean human runner (Raycast / Obsidian) with `-y` closes the task.
     sb.ok(&["d", "1", "-y"]);
     assert_eq!(
         Sandbox::field(&sb.card("tk-001"), "status").as_deref(),
@@ -352,14 +339,11 @@ fn non_tty_yes_policy_allows_human_runners_and_blocks_agent_env() {
     );
 }
 
-/// RED (predicted): evals have no timeout, and now run under the card lock, so one hung eval
-/// would block every other agent on that card forever.
 #[test]
 fn hung_eval_times_out_and_releases_the_lock() {
     let sb = Sandbox::new("hung");
     sb.ok(&["add", "p1 slow check"]);
     sb.ok(&["set", "1", "--eval", "sleep 30"]);
-    // Configure a short timeout through the generated config.
     let cfg = sb.root.join("home/.config/tkmd/config.toml");
     let text = std::fs::read_to_string(&cfg).unwrap();
     assert!(
@@ -395,7 +379,6 @@ fn hung_eval_times_out_and_releases_the_lock() {
     );
 }
 
-/// Mixed workload: agents add, claim, update and submit at once. Every card must stay valid.
 #[test]
 fn mixed_agent_workload_keeps_every_card_valid() {
     let sb = Sandbox::new("mixed");
@@ -423,7 +406,6 @@ fn mixed_agent_workload_keeps_every_card_valid() {
             format!("agent{}", i),
         ],
     });
-    // Refused claims are fine; crashes and corrupt cards are not.
     for o in &outs {
         let err = String::from_utf8_lossy(&o.stderr);
         assert!(!err.contains("panicked"), "tk panicked: {}", err);
@@ -440,8 +422,6 @@ fn mixed_agent_workload_keeps_every_card_valid() {
     }
 }
 
-/// RED (predicted): an unparsable config is silently replaced by defaults, which would also
-/// silently drop every `[policy]` guardrail.
 #[test]
 fn invalid_config_is_reported_not_ignored() {
     let sb = Sandbox::new("badcfg");
@@ -470,11 +450,8 @@ fn agents_cannot_turn_on_auto_accept() {
         "a non-terminal caller must not approve an eval"
     );
     assert!(Sandbox::field(&sb.card("tk-001"), "approved_eval").is_none());
-    // Revoking is always allowed.
     sb.ok(&["auto", "1", "--off"]);
 }
-
-// ---- Agent ergonomics: what a non-terminal caller sees ----
 
 #[test]
 fn piped_output_has_no_color_codes() {
@@ -527,10 +504,6 @@ fn lock_files_are_hidden() {
     assert!(visible.is_empty(), "visible lock files: {:?}", visible);
 }
 
-// ---- Findings from the independent Codex review ----
-
-/// RED (Codex F4): a background child kept the eval's output open past the timeout, and the
-/// eval then passed.
 #[test]
 fn background_eval_child_cannot_outlive_the_timeout() {
     let sb = Sandbox::new("bgtimeout");
@@ -557,8 +530,6 @@ unsafe extern "C" {
     fn flock(fd: i32, operation: i32) -> i32;
 }
 
-/// RED (Codex F3): three `tk dep` commands validated against the same old graph and together
-/// committed a cycle. Deterministic: hold every card lock, start all three, then release.
 #[cfg(unix)]
 #[test]
 fn concurrent_dependency_edges_cannot_form_a_cycle() {
@@ -606,7 +577,6 @@ fn concurrent_dependency_edges_cannot_form_a_cycle() {
     assert!(edges <= 2, "{} blocked_by edges written: a cycle", edges);
 }
 
-/// RED (Codex F6): `tk r` said "pending-close" when the task had auto-accepted into done.
 #[test]
 fn review_reports_auto_acceptance_truthfully() {
     let sb = Sandbox::new("automsg");
@@ -651,22 +621,6 @@ fn task_note_cli_accepts_flags_after_the_text() {
     assert!(!text.contains("-a claude"));
 }
 
-// ---- Round 8: angles the existing races (n=12-32) don't reach ----
-//
-// `CardLock::acquire_exclusive` (src/store/lock.rs) implements its exclusive lock as
-// create-lock-unlink-on-drop: a waiter that wakes from `flock()` must re-check that the inode
-// it just locked still matches the path on disk, because the previous holder unlinks the path
-// *before* releasing the flock, and any process can `open(..., O_CREAT)` a fresh inode at that
-// now-vacant path without waiting for anyone. A loser whose check fails goes around the loop
-// again (bounded at 1024 attempts) rather than racing straight back in. At n=12-32 contenders this
-// retry loop is essentially never exercised more than once or twice per process; the two tests
-// below push the same lock path far harder than any existing test does, from two different
-// angles, and check the lock file's own on-disk state afterward, not just the resulting cards.
-
-/// New angle: a single batch far above the existing max (32, in `mixed_agent_workload`). All
-/// `tk add` calls serialize on one store-wide lock file (`.lock` in the vault root) for id
-/// allocation, so 100 of them racing on it is a much harder stress test of the unlink/recreate
-/// handoff above than the existing n=16/32 add races, which never see it under real pressure.
 #[test]
 fn high_concurrency_adds_stay_unique_and_leave_no_stale_lock_file() {
     let sb = Sandbox::new("highn");
@@ -707,11 +661,6 @@ fn high_concurrency_adds_stay_unique_and_leave_no_stale_lock_file() {
         cards.len()
     );
 
-    // Every one of the n adds opened, locked and (on success) unlinked the same store-wide
-    // `.lock` file. Once every process has exited, nothing should still be holding or have
-    // abandoned a copy of it: a stale file here means some acquirer's lock was never cleanly
-    // handed off (e.g. it fell through the retry loop without the matching `CardLock` whose
-    // `Drop` unlinks the file).
     let leftover_locks: Vec<_> = std::fs::read_dir(sb.vault())
         .unwrap()
         .map(|e| e.expect("failed to read a vault directory entry while scanning for stale locks"))
@@ -726,16 +675,6 @@ fn high_concurrency_adds_stay_unique_and_leave_no_stale_lock_file() {
     );
 }
 
-/// New angle: a sustained run of separate bursts rather than one batch. Five successive waves
-/// of 20 concurrent adds (100 total, spread over time instead of one spawn-everything-at-once
-/// call) probe whether the lock lifecycle (create, lock, unlink-on-drop) and id allocation stay
-/// correct over *repeated* cold-start/full-drain cycles against a directory that already holds
-/// cards from earlier waves, not just within one contention episode. `Sandbox::race` waits for
-/// every child before returning, so waves never literally overlap in time -- this is about
-/// repetition over time, not concurrent waves; a single one-shot batch of the same total size
-/// can't show a defect that only appears once `next_id()` has to scan a directory other waves
-/// already populated (e.g. an id counter that skips or reuses a number once `tasks/` already
-/// holds cards from earlier waves).
 #[test]
 fn sustained_add_bursts_never_skip_or_reuse_ids() {
     let sb = Sandbox::new("sustained");
@@ -777,8 +716,6 @@ fn sustained_add_bursts_never_skip_or_reuse_ids() {
         cards.len()
     );
 
-    // Ids must be exactly tk-001..tk-100, contiguous: nothing skipped (a counter that over-reads
-    // its own in-flight siblings) and nothing reused (a counter that under-reads them).
     let mut nums: Vec<u32> = ids
         .iter()
         .filter_map(|id| id.strip_prefix("tk-").and_then(|n| n.parse::<u32>().ok()))
@@ -791,8 +728,6 @@ fn sustained_add_bursts_never_skip_or_reuse_ids() {
         total, waves
     );
 
-    // Same stale-lock-file check as above, now after repeated create/lock/unlink cycles spread
-    // across five separate waves instead of a single batch.
     let leftover_locks: Vec<_> = std::fs::read_dir(sb.vault())
         .unwrap()
         .map(|e| e.expect("failed to read a vault directory entry while scanning for stale locks"))
@@ -821,10 +756,8 @@ fn read_commands_emit_valid_json_and_compact_ls() {
     ]);
     sb.ok(&["claim", "1", "-o", "claude", "-s", "sess-1"]);
     sb.ok(&["review", "1", "-a", "claude", "-n", "ready"]);
-    // Add a second task in `ready` status so `review --json` proves it filters to `pending-close`.
     sb.ok(&["add", "p2", "ready task not in review"]);
 
-    // ls --json --compact omits body and returns compact summary fields
     let ls_out = sb.ok(&["ls", "--json", "--compact"]);
     let ls_json: serde_json::Value = serde_json::from_str(&ls_out).expect("valid ls compact json");
     let arr = ls_json.as_array().expect("ls json is array");
@@ -836,7 +769,6 @@ fn read_commands_emit_valid_json_and_compact_ls() {
         "compact summary must omit body: {ls_json}"
     );
 
-    // show --json returns full card including body
     let show_out = sb.ok(&["show", "1", "--json"]);
     let show_json: serde_json::Value = serde_json::from_str(&show_out).expect("valid show json");
     assert_eq!(show_json["id"], "tk-001");
@@ -847,21 +779,18 @@ fn read_commands_emit_valid_json_and_compact_ls() {
             .contains("Long body details")
     );
 
-    // review --json lists only pending-close cards (excludes ready tk-002)
     let rev_out = sb.ok(&["review", "--json"]);
     let rev_json: serde_json::Value = serde_json::from_str(&rev_out).expect("valid review json");
     let rev_arr = rev_json.as_array().expect("review json is array");
     assert_eq!(rev_arr.len(), 1);
     assert_eq!(rev_arr[0]["id"], "tk-001");
 
-    // stats --json returns structured telemetry
     let stats_out = sb.ok(&["stats", "--json"]);
     let stats_json: serde_json::Value = serde_json::from_str(&stats_out).expect("valid stats json");
     assert_eq!(stats_json["total"], 2);
     assert_eq!(stats_json["active_review_wait_count"], 1);
     assert_eq!(stats_json["completed_review_wait_count"], 0);
 
-    // history --json returns event entries with delta
     let hist_out = sb.ok(&["history", "1", "--json"]);
     let hist_json: serde_json::Value = serde_json::from_str(&hist_out).expect("valid history json");
     let hist_arr = hist_json.as_array().expect("history json is array");

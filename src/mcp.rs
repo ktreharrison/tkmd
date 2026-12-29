@@ -5,12 +5,8 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
 
-/// Default `task_list` page size: enough to pick work, small enough for an agent context.
 const DEFAULT_LIST_LIMIT: usize = 100;
 
-/// Runs a Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio.
-/// Supports BOTH newline-delimited JSON-RPC and LSP-style `Content-Length:` framed JSON-RPC
-/// so every agent (Claude Code, Codex, Pi, OpenCode, Goose, Gemini, Cursor) works out of the box.
 pub fn run_mcp_server(store: &TaskStore) -> Result<()> {
     let stdin = io::stdin();
     let mut reader = BufReader::new(stdin.lock());
@@ -20,7 +16,7 @@ pub fn run_mcp_server(store: &TaskStore) -> Result<()> {
         let mut first_line = String::new();
         let bytes_read = reader.read_line(&mut first_line)?;
         if bytes_read == 0 {
-            break; // EOF
+            break;
         }
 
         let trimmed = first_line.trim();
@@ -28,11 +24,9 @@ pub fn run_mcp_server(store: &TaskStore) -> Result<()> {
             continue;
         }
 
-        // Auto-detect LSP Content-Length framing vs newline-delimited JSON
         let (payload, use_content_length) =
             if let Some(len_str) = trimmed.strip_prefix("Content-Length:") {
                 let len: usize = len_str.trim().parse().unwrap_or(0);
-                // Consume remaining headers until empty line
                 loop {
                     let mut header_line = String::new();
                     if reader.read_line(&mut header_line)? == 0 || header_line.trim().is_empty() {
@@ -67,9 +61,6 @@ pub fn run_mcp_server(store: &TaskStore) -> Result<()> {
     Ok(())
 }
 
-/// Handle one JSON-RPC message. Returns the response to send, or `None` for notifications.
-/// Malformed JSON gets a -32700 parse error and unknown methods a -32601 error, so a client
-/// never waits on a request the server silently dropped.
 fn handle_message(store: &TaskStore, payload: &str) -> Option<Value> {
     let req: Value = match serde_json::from_str(payload) {
         Ok(v) => v,
@@ -89,7 +80,6 @@ fn handle_message(store: &TaskStore, payload: &str) -> Option<Value> {
             "error": { "code": -32600, "message": "Invalid Request: expected a JSON-RPC object" }
         }));
     }
-    // Notifications (no id) never get a response.
     let id = req.get("id").cloned()?;
     if !req.get("method").is_some_and(|m| m.is_string()) {
         return Some(json!({
@@ -291,7 +281,6 @@ fn handle_message(store: &TaskStore, payload: &str) -> Option<Value> {
     Some(response)
 }
 
-/// What an agent needs to pick and route work, without the card body. Empty fields are omitted.
 pub(crate) fn card_summary(c: &crate::model::TaskCard) -> Value {
     let m = &c.meta;
     let mut v = json!({
@@ -538,7 +527,6 @@ mod tests {
     fn test_mcp_tool_lifecycle() {
         let (store, tmp) = setup_test_store("lifecycle");
 
-        // 1. Add task via MCP
         let add_args = json!({
             "shorthand": "p0 Test MCP tool integration +ci dur:1h",
             "details": "Integration test for MCP",
@@ -552,7 +540,6 @@ mod tests {
         assert_eq!(added["priority"], "P0");
         assert_eq!(added["status"], "ready");
 
-        // 2. Claim task via MCP
         let claim_args = json!({
             "id": "1",
             "owner": "claude",
@@ -564,7 +551,6 @@ mod tests {
         assert_eq!(claimed["status"], "in-progress");
         assert_eq!(claimed["owner"], "claude");
 
-        // 3. Eval task via MCP
         let eval_args = json!({
             "id": "1",
             "actor": "claude"
@@ -573,7 +559,6 @@ mod tests {
         let eval_val: Value = serde_json::from_str(&eval_res).unwrap();
         assert_eq!(eval_val["passed"], true);
 
-        // 4. Submit review via MCP
         let rev_args = json!({
             "id": "1",
             "actor": "claude",
@@ -584,7 +569,6 @@ mod tests {
         let reviewed: Value = serde_json::from_str(&rev_res).unwrap();
         assert_eq!(reviewed["status"], "pending-close");
 
-        // 5. MCP cannot sign off, even when it claims to be the owner
         let comp_args = json!({
             "id": "1",
             "actor": "ken",
@@ -597,7 +581,6 @@ mod tests {
             crate::model::TaskStatus::PendingClose
         );
 
-        // 6. CPM calculation via MCP
         let cpm_res = handle_tool_call(&store, "task_cpm", &json!({})).expect("task_cpm failed");
         let cpm_val: Value = serde_json::from_str(&cpm_res).unwrap();
         assert_eq!(cpm_val["project_duration_seconds"], 3600);
@@ -713,7 +696,6 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
-    /// RED (Codex F9): malformed JSON got no response and unknown methods returned success.
     #[test]
     fn test_protocol_errors_are_reported() {
         let (store, tmp) = setup_test_store("protocol");
@@ -777,7 +759,6 @@ mod tests {
         );
         assert_eq!(val2["card"]["dod"][1], "Second item");
 
-        // Out-of-range indices rejected before closing.
         assert!(
             handle_tool_call(
                 &store,
@@ -795,7 +776,6 @@ mod tests {
             .is_err()
         );
 
-        // Toggling a DoD item on a pending-close task invalidates the review and returns to in-progress.
         store.claim_task("tk-001", "claude", None, false).unwrap();
         store
             .submit_for_review("tk-001", "claude", Some("done"), None)
@@ -810,7 +790,6 @@ mod tests {
         assert_eq!(val3["card"]["status"], "in-progress");
         assert!(val3["card"].get("receipt").is_none());
 
-        // Completed tasks reject DoD toggles.
         store
             .submit_for_review("tk-001", "claude", Some("re-submitted"), None)
             .unwrap();
@@ -837,7 +816,6 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
-    /// RED (Codex F8): an unbounded default list cost megabytes on large stores.
     #[test]
     fn test_task_list_is_paged_by_default() {
         let (store, tmp) = setup_test_store("paged");
@@ -861,7 +839,6 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
-    /// RED (Sourcery #24, #25): limit 0 paged forever; structurally invalid requests got no error.
     #[test]
     fn test_invalid_paging_and_requests_are_errors() {
         let (store, tmp) = setup_test_store("invalid");

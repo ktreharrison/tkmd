@@ -136,7 +136,8 @@ tk dep --aon       # Activity-on-Node diagram with schedule buffers
 ## 6. Code Invariants Over Comments
 
 Do not use prose comments to explain rules the compiler, linter, or test suite can enforce:
-- **Encode invariants in types and scoped APIs** (for example, newtypes for sanitized text, scoped lock helpers, or state enums carrying required fields) instead of warning comments at call sites.
+- **Encode invariants in types and scoped APIs** (for example, `#[must_use]` on `CardLock`, newtypes for sanitized text, scoped lock helpers, or state enums carrying required fields) instead of warning comments at call sites.
 - **Enforce mechanical rules with Clippy** (`undocumented_unsafe_blocks` crate-wide, `print_stdout` in `src/store/` and `src/mcp.rs`).
-- **Put regression history in commit messages and test names**, not `/// RED (bot #N):` archaeology comments in source or test files.
-- **Reserve comments for what types, linters, and tests cannot express**: `// SAFETY:` invariants on FFI and genuinely external OS/platform quirks.
+- **Enforce comment limits in `tests/invariants.rs`**: max 2 consecutive comment lines, no `/* ... */` block comments, and no review/issue archaeology markers (`RED (`, `RED:`, `Sourcery`, `Codex F`, `issue #`, `PR #`, `Round 8`, `bug-bash`).
+- **Put regression history in commit messages and test names**, not comments in source or test files.
+- **Reserve comments for what types, linters, and tests cannot express**: `// SAFETY:` invariants on FFI, Clap `--help` strings, and genuinely external OS/platform quirks.

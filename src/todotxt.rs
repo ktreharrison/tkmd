@@ -1,8 +1,5 @@
 use chrono::{Duration, Local};
 
-/// Parser for human-friendly & `todo.txt` shorthand syntax.
-/// Supports zsh-safe unquoted priorities (`p0`, `p1`, `!1`, `(A)`), natural dates (`due:today`, `due:tomorrow`, `due:+3d`),
-/// `+project`, `@owner`, and `#tag`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedTodo {
     pub title: String,
@@ -47,7 +44,6 @@ pub fn parse_todotxt(input: &str, default_owner: &str) -> ParsedTodo {
     let mut words: Vec<&str> = Vec::new();
 
     for (idx, token) in input.split_whitespace().enumerate() {
-        // 1a. Classic todo.txt priority: (A) -> P0, (B) -> P1, (C) -> P2, (D) -> P3
         if idx == 0 && token.len() == 3 && token.starts_with('(') && token.ends_with(')') {
             let letter = token.chars().nth(1).unwrap_or('C').to_ascii_uppercase();
             priority = match letter {
@@ -59,7 +55,6 @@ pub fn parse_todotxt(input: &str, default_owner: &str) -> ParsedTodo {
             continue;
         }
 
-        // 1b. Zsh-safe unquoted priority tokens: p0, p1, p2, p3, !0, !1, !2, !3
         let lower_tok = token.to_lowercase();
         if matches!(
             lower_tok.as_str(),
@@ -70,7 +65,6 @@ pub fn parse_todotxt(input: &str, default_owner: &str) -> ParsedTodo {
             continue;
         }
 
-        // 2. @owner (e.g. @ken, @hermes, @pi, @codex, @claude)
         if let Some(rest) = token.strip_prefix('@')
             && !rest.is_empty()
         {
@@ -78,7 +72,6 @@ pub fn parse_todotxt(input: &str, default_owner: &str) -> ParsedTodo {
             continue;
         }
 
-        // 3. +project (e.g. +emba -> [[emba]], +agent-os -> [[agent-os]])
         if let Some(rest) = token.strip_prefix('+')
             && !rest.is_empty()
         {
@@ -89,7 +82,6 @@ pub fn parse_todotxt(input: &str, default_owner: &str) -> ParsedTodo {
             continue;
         }
 
-        // 4. #tag (e.g. #ai-tools)
         if let Some(rest) = token.strip_prefix('#')
             && !rest.is_empty()
         {
@@ -97,7 +89,6 @@ pub fn parse_todotxt(input: &str, default_owner: &str) -> ParsedTodo {
             continue;
         }
 
-        // 5. ~duration estimate (e.g. ~15m, ~2h, ~45s, ~3d)
         if let Some(rest) = token.strip_prefix('~')
             && !rest.is_empty()
             && (rest.ends_with('s')
@@ -110,7 +101,6 @@ pub fn parse_todotxt(input: &str, default_owner: &str) -> ParsedTodo {
             continue;
         }
 
-        // 6. key:value pairs (due:tomorrow, due:+3d, dur:15m, est:2h, p:P1, owner:pi, sid:8y9380573586)
         if let Some((k, v)) = token.split_once(':') {
             match k.to_lowercase().as_str() {
                 "due" if !v.is_empty() => {

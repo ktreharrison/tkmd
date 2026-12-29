@@ -31,14 +31,12 @@ fn test_update_task_properties() {
     };
     fs::create_dir_all(&store.tasks_path).unwrap();
 
-    // 1. Add task
     let card = store
         .add_task("p1 Initial task +test @ken", None, vec![], None, None)
         .unwrap();
     assert_eq!(card.meta.title, "Initial task");
     assert_eq!(card.meta.priority, "P1");
 
-    // 2. Update task with update_task
     let updated = store
         .update_task(
             &card.meta.id,
@@ -65,9 +63,6 @@ fn test_update_task_properties() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// Issue #20: a title/owner/note carrying raw ESC/BEL bytes must not reach storage intact —
-/// `tk ls`/`tk show`/`tk h` print these fields verbatim, so a raw control byte there is a live
-/// terminal escape (OSC window-title rewrite, etc.) for whoever reads the card next.
 #[test]
 fn test_control_bytes_are_stripped_from_title_owner_and_note() {
     let (store, tmp) = hardening_store("controlbytes");
@@ -108,18 +103,11 @@ fn test_control_bytes_are_stripped_from_title_owner_and_note() {
         claimed.meta.owner
     );
     assert!(claimed.meta.owner.contains("owner-pwned") && claimed.meta.owner.contains("evil"));
-    // The claim's own log line (card body) must carry the same sanitized owner, not a second,
-    // unsanitized copy of the raw argument. The body is legitimately multi-line (each log
-    // entry is its own line), so check for the specific injected bytes, not every control byte.
     assert!(
         !claimed.body.chars().any(|c| c == esc || c == bel),
         "claim body still carries a raw ESC/BEL byte: {:?}",
         claimed.body
     );
-    // `log_event`'s JSON escaping already hides a raw control byte *in the .jsonl file bytes*
-    // (serde_json emits `\u001b`, not the live ESC byte), so the real check is on the value
-    // tkmd hands back out once the event is read back and deserialized — that's what `tk h`
-    // actually prints.
     let claim_event = store
         .read_events()
         .unwrap()
@@ -151,9 +139,6 @@ fn test_control_bytes_are_stripped_from_title_owner_and_note() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// Sourcery finding: `update_task`'s title sanitization can reduce an all-control-character
-/// title to an empty string; unlike creation, the update path stored it anyway. A blank title
-/// (and blank `# ` heading) must be refused the same way creation already refuses one.
 #[test]
 fn test_update_task_rejects_a_title_that_sanitizes_to_empty() {
     let (store, tmp) = hardening_store("blanktitle");
@@ -179,7 +164,6 @@ fn test_update_task_rejects_a_title_that_sanitizes_to_empty() {
     );
     assert!(res.unwrap_err().to_string().contains("empty"));
 
-    // The original title and heading must be untouched.
     let reloaded = store.find_task(&card.meta.id).unwrap();
     assert_eq!(reloaded.meta.title, "Real title");
     assert!(reloaded.body.contains("# Real title"));
@@ -187,11 +171,6 @@ fn test_update_task_rejects_a_title_that_sanitizes_to_empty() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// Issue #22: rewriting an *existing* file (e.g. `tk init` re-run over a config that's already
-/// there) must never let a concurrent reader observe a half-written file. Exercises the
-/// primitive directly — real separate OS processes reproduced this at an ~8% hit rate in the
-/// issue; same-process threads racing tightly on one `rewrite_file_atomically` target make the
-/// same torn-write window easy to hit without the flakiness of spawning real subprocesses.
 #[test]
 fn test_rewrite_file_atomically_never_exposes_a_torn_write() {
     use std::sync::Arc;
@@ -201,7 +180,6 @@ fn test_rewrite_file_atomically_never_exposes_a_torn_write() {
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
     let path = tmp.join("config.toml");
-    // Seed it so every rewrite from here on is a genuine overwrite, not a first create.
     rewrite_file_atomically(&path, &"a".repeat(2000)).unwrap();
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -226,10 +204,6 @@ fn test_rewrite_file_atomically_never_exposes_a_torn_write() {
             std::thread::spawn(move || {
                 let mut reads = 0u32;
                 while !stop.load(Ordering::Relaxed) {
-                    // A broken rewrite (e.g. remove-then-rename) could briefly make the path
-                    // vanish instead of tearing its content; a read error is that same class
-                    // of defect and must fail the test too, not be silently skipped
-                    // (sourcery finding "missing-file windows go unnoticed").
                     let content = fs::read_to_string(&path).unwrap_or_else(|e| {
                         panic!("rewrite made the file unreadable mid-race: {e}")
                     });
@@ -265,9 +239,6 @@ fn test_rewrite_file_atomically_never_exposes_a_torn_write() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// Sourcery finding: `rename` replaces whatever directory entry it is given, so without
-/// resolving the real target first, rewriting a symlinked config replaces the *symlink* with a
-/// plain file instead of writing through it.
 #[cfg(unix)]
 #[test]
 fn test_rewrite_file_atomically_writes_through_a_symlink() {
@@ -296,9 +267,6 @@ fn test_rewrite_file_atomically_writes_through_a_symlink() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// Sourcery finding: a fresh temp file gets permissions from the process umask, so renaming it
-/// over a config the operator hardened (e.g. `chmod 600`) would widen it back to the umask's
-/// default instead of keeping the existing, tighter mode.
 #[cfg(unix)]
 #[test]
 fn test_rewrite_file_atomically_preserves_existing_permissions() {
@@ -372,7 +340,6 @@ fn test_concurrent_atomic_writes() {
         h.join().unwrap();
     }
 
-    // Re-read card to verify file is valid, non-corrupted Markdown/YAML
     let final_card = store.find_task(&card.meta.id).unwrap();
     assert!(final_card.meta.owner.starts_with("agent_"));
     assert_eq!(final_card.meta.title, "Shared agent task");
@@ -435,13 +402,11 @@ fn test_local_vs_global_aggregation() {
         is_uninitialized_local: false,
     };
 
-    // Add task to local store
     let c_loc = local_store
         .add_task("p1 Local repo task", None, vec![], None, None)
         .unwrap();
     assert_eq!(c_loc.scope, CardScope::Local);
 
-    // Add task to peer global store
     let c_glob = local_store
         .peer
         .as_ref()
@@ -450,7 +415,6 @@ fn test_local_vs_global_aggregation() {
         .unwrap();
     assert_eq!(c_glob.scope, CardScope::Global);
 
-    // When listing with ScopeSelection::All, should return both!
     let all = local_store.list_all().unwrap();
     assert_eq!(all.len(), 2);
     assert!(
@@ -462,7 +426,6 @@ fn test_local_vs_global_aggregation() {
             .any(|c| c.scope == CardScope::Global && c.meta.title == "Global vault task")
     );
 
-    // When active_scope is Local, returns only local
     local_store.active_scope = ScopeSelection::Local;
     let loc_only = local_store.list_all().unwrap();
     assert_eq!(loc_only.len(), 1);
@@ -502,7 +465,6 @@ fn test_eval_gate_blocks_failing_command() {
         is_uninitialized_local: false,
     };
 
-    // Add task with failing eval command
     let card = store
         .add_task(
             "p0 Failing task",
@@ -514,13 +476,11 @@ fn test_eval_gate_blocks_failing_command() {
         .unwrap();
     assert_eq!(card.meta.status, TaskStatus::Ready);
 
-    // Submitting for review must fail!
     let res = store.submit_for_review("1", "agent", Some("Finished work"), None);
     assert!(res.is_err());
     let err_msg = res.unwrap_err().to_string();
     assert!(err_msg.contains("Eval failed for tk-001"));
 
-    // Card status must still be ready
     let reloaded = store.find_task("1").unwrap();
     assert_eq!(reloaded.meta.status, TaskStatus::Ready);
 
@@ -557,7 +517,6 @@ fn test_eval_gate_passes_valid_command() {
         is_uninitialized_local: false,
     };
 
-    // Add task with passing eval command
     store
         .add_task(
             "p0 Passing task",
@@ -568,7 +527,6 @@ fn test_eval_gate_passes_valid_command() {
         )
         .unwrap();
 
-    // Submitting for review should succeed and transition to pending-close
     let reviewed = store
         .submit_for_review(
             "1",
@@ -618,17 +576,13 @@ fn test_agent_guardrail_cannot_mark_done() {
         .add_task("p1 Agent work", None, vec![], None, None)
         .unwrap();
 
-    // An AI agent attempts to directly complete the task
     let res = store
         .complete_task("1", "claude", Some("I am done!"))
         .unwrap();
 
-    // Guardrail MUST intercept and force status to pending-close (not done!)
     assert_eq!(res.meta.status, TaskStatus::PendingClose);
     assert_ne!(res.meta.status, TaskStatus::Done);
 
-    // Even if an agent task is called with default_owner ("ken") while in-progress,
-    // it must still divert to pending-close first because it has not yet been reviewed!
     let card2 = store
         .add_task("p1 Another agent task @claude", None, vec![], None, None)
         .unwrap();
@@ -671,7 +625,6 @@ fn test_human_sign_off_marks_done_and_checks_dod() {
         is_uninitialized_local: false,
     };
 
-    // Add task with DoD checklist
     let card = store
         .add_task(
             "p0 Deliverable",
@@ -683,22 +636,18 @@ fn test_human_sign_off_marks_done_and_checks_dod() {
         .unwrap();
     assert!(card.body.contains("- [ ] Unit tests pass"));
 
-    // Agent submits for review
     store
         .submit_for_review("1", "agent", Some("All ready"), None)
         .unwrap();
 
-    // Human completes task at an interactive terminal
     let done_card = store
         .complete_task_with("1", "ken", Some("LGTM approved"), Approval::Interactive)
         .unwrap();
     assert_eq!(done_card.meta.status, TaskStatus::Done);
     assert_eq!(done_card.meta.approval.as_deref(), Some("interactive"));
-    // DoD items must now be checked off (- [x])
     assert!(done_card.body.contains("- [x] Unit tests pass"));
     assert!(done_card.body.contains("- [x] Docs written"));
 
-    // Verify lifecycle event was written to .events.jsonl
     let events = store.read_events().unwrap();
     assert!(
         events
@@ -715,13 +664,10 @@ fn test_uninitialized_local_scope_does_not_create_directory() {
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
 
-    // Simulate loading an uninitialized local store
     let local_store = TaskStore::load_local_store(&tmp).unwrap();
     assert!(!local_store.is_uninitialized_local);
-    // The tasks directory MUST NOT have been created by load_local_store!
     assert!(!local_store.tasks_path.exists());
 
-    // Listing cards on non-existent directory must return empty Vec cleanly without error
     let cards = local_store.list_store_cards().unwrap();
     assert!(cards.is_empty());
     assert!(!local_store.tasks_path.exists());
@@ -821,7 +767,6 @@ fn test_untrusted_caller_cannot_close_pending_review() {
         .unwrap();
     store.submit_for_review("1", "claude", None, None).unwrap();
 
-    // Claiming to be the owner by name is not enough.
     let res = store.complete_task("1", "ken", Some("self-approve"));
     assert!(res.is_err());
     assert!(
@@ -844,7 +789,6 @@ fn test_claim_guards_owner_and_state() {
         .unwrap();
     store.claim_task("1", "claude", None, false).unwrap();
 
-    // Another agent cannot take it silently.
     let steal = store.claim_task("1", "codex", None, false);
     assert!(
         steal
@@ -852,18 +796,14 @@ fn test_claim_guards_owner_and_state() {
             .to_string()
             .contains("`claude` is working on it")
     );
-    // Re-claiming your own task is fine.
     store.claim_task("1", "claude", None, false).unwrap();
-    // Forced takeover is allowed and recorded.
     let taken = store.claim_task("1", "codex", None, true).unwrap();
     assert_eq!(taken.meta.owner, "codex");
     assert!(taken.body.contains("forced takeover from `claude`"));
 
-    // Work under review cannot be reclaimed without --force.
     store.submit_for_review("1", "codex", None, None).unwrap();
     assert!(store.claim_task("1", "claude", None, false).is_err());
 
-    // Closed work can never be reclaimed.
     store.add_task("p1 Mine", None, vec![], None, None).unwrap();
     store
         .complete_task_with("2", "ken", None, Approval::Interactive)
@@ -953,15 +893,12 @@ fn test_receipt_goes_stale_when_output_changes() {
     let snap = reviewed.meta.receipt.as_ref().unwrap().snapshot.clone();
     assert!(snap.is_some(), "expected a git snapshot in a git repo");
 
-    // Card writes must not change the snapshot (cards are excluded).
     assert_eq!(store.worktree_snapshot(), snap);
 
-    // Output changes after the eval passed: approval is refused.
     fs::write(tmp.join("work.txt"), "v2").unwrap();
     let res = store.complete_task_with("1", "ken", None, Approval::Interactive);
     assert!(res.unwrap_err().to_string().contains("output changed"));
 
-    // Re-submitting binds the new output; approval then succeeds.
     store.submit_for_review("1", "claude", None, None).unwrap();
     let done = store
         .complete_task_with("1", "ken", None, Approval::Interactive)
@@ -970,10 +907,6 @@ fn test_receipt_goes_stale_when_output_changes() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-// ---- Edge cases (TDD: RED marks behaviour the pre-change code got wrong) ----
-
-/// RED: `find_task` matched the query anywhere in the full path, so a word from a parent
-/// directory selected the first card in the store.
 #[test]
 fn test_find_task_ignores_directory_names() {
     let (store, tmp) = hardening_store("findpath-unique");
@@ -988,7 +921,6 @@ fn test_find_task_ignores_directory_names() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// RED: an ambiguous slug query silently picked the first match (dangerous for `tk d`).
 #[test]
 fn test_find_task_ambiguous_query_is_an_error() {
     let (store, tmp) = hardening_store("ambiguous");
@@ -1008,7 +940,6 @@ fn test_find_task_ambiguous_query_is_an_error() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// RED: numeric queries fell through to substring path matching, so `100` hit `tk-1000`.
 #[test]
 fn test_numeric_query_never_matches_a_longer_id() {
     let (store, tmp) = hardening_store("ids");
@@ -1031,7 +962,6 @@ fn test_numeric_query_never_matches_a_longer_id() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// RED: `add_dependency` accepted cycles, which deadlock the schedule.
 #[test]
 fn test_dependency_cycle_is_rejected() {
     let (store, tmp) = hardening_store("cycle");
@@ -1056,7 +986,6 @@ fn test_dependency_cycle_is_rejected() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// RED: a blocked task (open dependencies) could be submitted for review.
 #[test]
 fn test_blocked_task_cannot_be_submitted() {
     let (store, tmp) = hardening_store("blocked-submit");
@@ -1080,7 +1009,6 @@ fn test_blocked_task_cannot_be_submitted() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// RED: any agent could submit another agent's claimed work.
 #[test]
 fn test_only_the_owner_submits_claimed_work() {
     let (store, tmp) = hardening_store("owner-submit");
@@ -1133,7 +1061,6 @@ fn test_receipt_survives_unrelated_card_changes() {
         )
         .unwrap();
     store.submit_for_review("1", "claude", None, None).unwrap();
-    // Other agents keep creating and editing cards while the review waits.
     store
         .add_task("p1 other work", None, vec![], None, None)
         .unwrap();
@@ -1145,8 +1072,6 @@ fn test_receipt_survives_unrelated_card_changes() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// Scale: one blocker with many dependents. RED (predicted): the cascade re-read every card
-/// for every dependent (quadratic). Run with `cargo test --release -- --ignored`.
 #[test]
 #[ignore]
 fn scale_cascade_unblocks_many_dependents_quickly() {
@@ -1185,8 +1110,6 @@ fn scale_cascade_unblocks_many_dependents_quickly() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-// ---- Contract approval: the human approves the check, the agent delivers against it ----
-
 #[test]
 fn test_auto_accepted_task_closes_when_its_approved_eval_passes() {
     let (store, tmp) = hardening_store("auto-close");
@@ -1204,7 +1127,6 @@ fn test_auto_accepted_task_closes_when_its_approved_eval_passes() {
         .unwrap();
     assert_eq!(done.meta.status, TaskStatus::Done);
     assert_eq!(done.meta.approval.as_deref(), Some("auto:eval"));
-    // Auto-closing unblocks dependents like a manual sign-off.
     assert_eq!(store.find_task("2").unwrap().meta.status, TaskStatus::Ready);
     let events = store.read_events().unwrap();
     assert!(
@@ -1291,9 +1213,6 @@ fn test_revoking_auto_accept_returns_to_manual_review() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-// ---- Findings from the independent Codex review (and one found while reproducing it) ----
-
-/// RED (Codex F5): a blocker whose card was deleted counted as closed, so claim failed open.
 #[test]
 fn test_missing_blocker_keeps_the_task_blocked() {
     let (store, tmp) = hardening_store("missing-blocker");
@@ -1310,8 +1229,6 @@ fn test_missing_blocker_keeps_the_task_blocked() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// RED (found reproducing F5): deleting or archiving the newest card let `add` reuse its id,
-/// so old references and history silently pointed at a different task.
 #[test]
 fn test_ids_are_never_reused_after_delete_or_archive() {
     let (store, tmp) = hardening_store("id-reuse");
@@ -1346,7 +1263,6 @@ fn test_ids_are_never_reused_after_delete_or_archive() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// RED (Codex F7): without git the receipt silently had no snapshot.
 #[test]
 fn test_receipt_says_why_there_is_no_snapshot() {
     let (store, tmp) = hardening_store("no-snapshot");
@@ -1364,8 +1280,6 @@ fn test_receipt_says_why_there_is_no_snapshot() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// Codex F1: hand-edited cards could claim `done` or an approval with no matching event.
-/// tkmd cannot stop an agent that writes the store, but `tk doctor` must notice.
 #[test]
 fn test_doctor_flags_cards_the_event_log_does_not_explain() {
     let (store, tmp) = hardening_store("doctor");
@@ -1430,10 +1344,6 @@ fn test_doctor_flags_cards_the_event_log_does_not_explain() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-// ---- Sourcery review findings (PR #1) ----
-
-/// RED (Sourcery #30, a regression from the missing-blocker fix): an archived, done
-/// blocker was treated as missing, so its dependents stayed blocked.
 #[test]
 fn test_archived_done_blocker_does_not_block() {
     let (store, tmp) = hardening_store("archived-blocker");
@@ -1453,8 +1363,6 @@ fn test_archived_done_blocker_does_not_block() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// RED (Sourcery #3, #28): approval must cover the receipt the human was shown, not a
-/// newer one an agent wrote while the prompt was open.
 #[test]
 fn test_approval_refuses_a_receipt_changed_after_display() {
     let (store, tmp) = hardening_store("changed-receipt");
@@ -1483,7 +1391,6 @@ fn test_approval_refuses_a_receipt_changed_after_display() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// RED (Sourcery #10): a blocker added after submit did not stop approval.
 #[test]
 fn test_pending_task_with_a_new_blocker_cannot_be_approved() {
     let (store, tmp) = hardening_store("pending-blocked");
@@ -1503,7 +1410,6 @@ fn test_pending_task_with_a_new_blocker_cannot_be_approved() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// RED (Sourcery #5): output changed by the eval itself (or while it ran) was receipted.
 #[test]
 fn test_output_changing_during_eval_is_refused() {
     if !git_available() {
@@ -1529,7 +1435,6 @@ fn test_output_changing_during_eval_is_refused() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// RED (Sourcery #8): changing the Definition of Done after submit left the review valid.
 #[test]
 fn test_dod_change_invalidates_review() {
     let (store, tmp) = hardening_store("dod-change");
@@ -1560,7 +1465,6 @@ fn test_dod_change_invalidates_review() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// RED (Sourcery #9): a blank eval passed `require_eval` and then ran as an empty command.
 #[test]
 fn test_blank_eval_counts_as_no_eval() {
     let (mut store, tmp) = hardening_store("blank-eval");
@@ -1576,8 +1480,6 @@ fn test_blank_eval_counts_as_no_eval() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// RED (Sourcery #16): a failing daily-note write returned before the unblock cascade, so the
-/// task was done but its dependents stayed blocked.
 #[test]
 fn test_daily_note_failure_does_not_strand_dependents() {
     let (mut store, tmp) = hardening_store("note-fail");
@@ -1597,7 +1499,6 @@ fn test_daily_note_failure_does_not_strand_dependents() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// RED (Sourcery #26): the owner forcing their own task back from review was not recorded.
 #[test]
 fn test_forced_take_back_from_review_is_recorded() {
     let (store, tmp) = hardening_store("take-back");
@@ -1620,8 +1521,6 @@ fn test_forced_take_back_from_review_is_recorded() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// RED (Sourcery #15): a global task closed through the local store did not unblock its
-/// global dependents.
 #[test]
 fn test_closing_a_peer_task_cascades_in_the_peer_store() {
     let (global, gtmp) = hardening_store("peer-global");
@@ -1696,7 +1595,6 @@ fn test_add_note_rolls_back_card_when_event_log_fails() {
     let card_path = Path::new(&created.path);
     let before = fs::read_to_string(card_path).unwrap();
 
-    // Replace `.events.jsonl` with a directory so appending the event fails.
     let events_path = store.tasks_path.join(".events.jsonl");
     let _ = fs::remove_file(&events_path);
     fs::create_dir_all(&events_path).unwrap();
@@ -1712,7 +1610,6 @@ fn test_add_note_rolls_back_card_when_event_log_fails() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// RED (Sourcery #27): doctor ignored archived cards and stuck dependents.
 #[test]
 fn test_doctor_checks_archive_and_stuck_dependents() {
     let (store, tmp) = hardening_store("doctor-archive");
@@ -1747,13 +1644,10 @@ fn test_doctor_checks_archive_and_stuck_dependents() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-// ---- Eval contract pinning (dev.to review by prpatel05) ----
-
 fn write_check(store: &TaskStore, body: &str) {
     fs::write(Path::new(&store.config.vault_path).join("check.sh"), body).unwrap();
 }
 
-/// RED: an agent could edit the script its eval runs, after claiming, and get a green close.
 #[test]
 fn test_editing_the_eval_script_after_claim_blocks_sign_off() {
     if !git_available() {
@@ -1795,7 +1689,6 @@ fn test_editing_the_eval_script_after_claim_blocks_sign_off() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// RED: changing the eval command itself after claim only warned.
 #[test]
 fn test_changing_the_eval_command_after_claim_blocks_sign_off() {
     let (store, tmp) = hardening_store("pin-command");
@@ -1824,7 +1717,6 @@ fn test_changing_the_eval_command_after_claim_blocks_sign_off() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// RED: re-claiming must not reset the pinned check (edit, re-claim, launder).
 #[test]
 fn test_reclaiming_does_not_reset_the_pinned_check() {
     if !git_available() {
@@ -1851,7 +1743,6 @@ fn test_reclaiming_does_not_reset_the_pinned_check() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// RED: `tk auto` approved a script name, so editing the script still auto-closed.
 #[test]
 fn test_auto_accept_skips_when_the_approved_script_changed() {
     if !git_available() {
@@ -1874,7 +1765,6 @@ fn test_auto_accept_skips_when_the_approved_script_changed() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// RED: outside git there was no snapshot, so a script edited after submit went unnoticed.
 #[test]
 fn test_script_edited_after_submit_is_refused_without_git_snapshot() {
     if !git_available() {
@@ -1925,8 +1815,6 @@ fn test_unchanged_check_closes_normally() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// RED (Sourcery PR #2, #2): `git hash-object` ignores the mode, so making the pinned
-/// script executable after claim went unnoticed.
 #[cfg(unix)]
 #[test]
 fn test_making_the_script_executable_after_claim_is_a_change() {
@@ -1959,8 +1847,6 @@ fn test_making_the_script_executable_after_claim_is_a_change() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// RED (Sourcery PR #2, #1): closing your own task directly after accepting a changed check
-/// recorded a plain `interactive` approval, hiding the acceptance.
 #[test]
 fn test_direct_close_records_an_accepted_check_change() {
     let (store, tmp) = hardening_store("pin-direct");
@@ -2001,7 +1887,6 @@ fn test_direct_close_records_an_accepted_check_change() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// Issue #3: Pinned eval check also pins files a script sources or imports.
 #[test]
 fn test_editing_a_sourced_helper_script_after_claim_blocks_sign_off() {
     let (store, tmp) = hardening_store("pin-sourced");
@@ -2033,7 +1918,6 @@ fn test_editing_a_sourced_helper_script_after_claim_blocks_sign_off() {
             .contains_key("scripts/helper.sh")
     );
 
-    // Agent edits the sourced helper script without touching check.sh.
     fs::write(scripts_dir.join("helper.sh"), "exit 0\n").unwrap();
     let r = store
         .submit_for_review("1", "claude", None, None)
@@ -2056,7 +1940,6 @@ fn test_editing_a_sourced_helper_script_after_claim_blocks_sign_off() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// Issue #4: Eval input pinning is computed in-process and works without `git` on PATH.
 #[test]
 fn test_eval_inputs_pinned_without_git() {
     let (store, tmp) = hardening_store("pin-nogit");
@@ -2083,7 +1966,6 @@ fn test_archive_many_and_lockfile_cleanup() {
             .unwrap();
     }
 
-    // Verify CardLock unlinked its `.lock` file automatically on drop.
     let lingering_locks: Vec<_> = fs::read_dir(&store.tasks_path)
         .unwrap()
         .flatten()
@@ -2095,7 +1977,6 @@ fn test_archive_many_and_lockfile_cleanup() {
         lingering_locks
     );
 
-    // Seed a legacy orphan `.tk-002-task-two.lock` to verify sweep_orphan_locks cleans it up.
     let legacy_lock = store.tasks_path.join(".tk-002-task-two.lock");
     fs::write(&legacy_lock, b"").unwrap();
 
@@ -2108,7 +1989,6 @@ fn test_archive_many_and_lockfile_cleanup() {
         "expected legacy lock file to be swept on archive"
     );
 
-    // Prune reaches both live `done` cards (tk-001) and archived cards (tk-002).
     let tk1_path = PathBuf::from(store.find_task("1").unwrap().path);
     let tk2_path = store.tasks_path.join("archive").join(
         PathBuf::from(store.find_archived("2").unwrap().path)
@@ -2127,7 +2007,6 @@ fn test_archive_many_and_lockfile_cleanup() {
         "unlisted archived card must survive"
     );
 
-    // Pruned cards leave the store consistent, and their IDs are never reused.
     assert!(store.integrity_report().unwrap().is_empty());
     assert_eq!(
         store
@@ -2138,7 +2017,6 @@ fn test_archive_many_and_lockfile_cleanup() {
         "tk-004"
     );
 
-    // Bare prune removes every remaining done/archived card, including tk-003 in archive/.
     assert_eq!(store.prune_many(&[]).unwrap(), vec!["tk-003".to_string()]);
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -2184,7 +2062,6 @@ fn test_eval_dry_run_reports_without_running() {
 #[test]
 fn test_eval_dry_run_flags_bad_gates() {
     let (store, tmp) = hardening_store("dry-run-bad");
-    // 1: absolute cd target and named script both missing
     store
         .add_task(
             "p1 missing paths",
@@ -2194,11 +2071,9 @@ fn test_eval_dry_run_flags_bad_gates() {
             None,
         )
         .unwrap();
-    // 2: the command itself does not parse
     store
         .add_task("p1 bad syntax", None, vec![], Some("if then".into()), None)
         .unwrap();
-    // 3: the named script does not parse
     write_check(&store, "if then fi\n");
     store
         .add_task(
@@ -2209,7 +2084,6 @@ fn test_eval_dry_run_flags_bad_gates() {
             None,
         )
         .unwrap();
-    // 4: unknown program
     store
         .add_task(
             "p1 unknown program",
@@ -2373,7 +2247,6 @@ fn test_replace_details_without_sections() {
 #[test]
 fn test_assign_on_claim_leaves_new_tasks_unassigned() {
     let (mut store, tmp) = hardening_store("assign-on-claim");
-    // Default policy: new tasks belong to the configured owner, as before.
     let owned = store
         .add_task("p1 default owner", None, vec![], None, None)
         .unwrap();
@@ -2476,7 +2349,6 @@ fn test_task_note_appends_only() {
         )
         .unwrap();
 
-    // Only the log grew: spec, DoD, eval, owner and status are unchanged.
     assert!(after.body.starts_with(before.body.trim_end()));
     assert!(
         after
@@ -2540,7 +2412,6 @@ fn test_task_note_notes_since_claim() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// A CLI-mode store in its own temp dir, with `hooks` as its config's `[hooks]` table.
 fn hook_store(name: &str, scope: CardScope, hooks: Hooks) -> (TaskStore, PathBuf) {
     let tmp = std::env::temp_dir().join(format!("tkmd-hook-{}-{}", name, std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
@@ -2589,7 +2460,6 @@ fn test_hooks_off_by_default_and_absent_from_new_configs() {
     assert_eq!(cfg.hooks, Hooks::default());
     assert!(cfg.hooks.on_done.is_none());
     assert_eq!(cfg.hooks.hook_timeout_secs, 30);
-    // A default config file does not grow a [hooks] table.
     assert!(!toml::to_string_pretty(&cfg).unwrap().contains("[hooks]"));
 
     let (store, tmp) = hook_store("off", CardScope::Global, Hooks::default());
@@ -2633,7 +2503,6 @@ fn test_on_done_hook_runs_after_sign_off_with_env_and_stdin() {
         )
         .unwrap();
 
-    // Submitting for review is not a sign-off: the hook must not run.
     store.submit_for_review("1", "agent", None, None).unwrap();
     assert!(!out.exists(), "hook ran on pending-close");
 
@@ -2645,7 +2514,6 @@ fn test_on_done_hook_runs_after_sign_off_with_env_and_stdin() {
     let written = fs::read_to_string(&out).expect("hook did not run on done");
     let mut lines = written.lines();
     let env_line = lines.next().unwrap();
-    // Hooks get resolved absolute paths (on macOS /var is a symlink to /private/var).
     let card_abs = hooks::absolute(&done.path).to_string_lossy().into_owned();
     let board_abs = hooks::absolute(&store.config.vault_path)
         .to_string_lossy()
@@ -2709,7 +2577,6 @@ fn test_board_config_cannot_set_hooks() {
     let marker = marker_dir.join("ran");
     let board_hook = on_done(&format!("touch '{}'", marker.display()));
 
-    // A local board whose own config sets [hooks], with a user config that sets none.
     let (mut local, tmp) = hook_store("board", CardScope::Local, board_hook.clone());
     let (user, user_tmp) = hook_store("user", CardScope::Global, Hooks::default());
     local.peer = Some(Box::new(user));
@@ -2726,12 +2593,10 @@ fn test_board_config_cannot_set_hooks() {
         hooks::HookOutcome::NotConfigured
     );
 
-    // The same command in the user config does run for that board's cards.
     local.peer.as_mut().unwrap().config.hooks = board_hook;
     assert_eq!(local.run_on_done_hook(&done), hooks::HookOutcome::Ran);
     assert!(marker.exists());
 
-    // A local store with no user config loaded runs nothing.
     local.peer = None;
     assert_eq!(
         local.run_on_done_hook(&done),
@@ -2747,11 +2612,6 @@ fn test_board_hooks_table_is_dropped_even_when_malformed() {
     let tmp = std::env::temp_dir().join(format!("tkmd-hook-boardcfg-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(tmp.join("tasks")).unwrap();
-    // Escape `\` before embedding the path in a hand-written TOML basic string: on Windows
-    // `tmp.display()` is backslash-separated, and an un-escaped `\U`/`\A`/... reads as an
-    // invalid (or, worse, silently wrong) TOML escape sequence, not a literal backslash. A
-    // no-op on Unix, where paths never contain `\`. Found by this project's own windows-latest
-    // CI run (issues #20/#17's round-7 bug-bash).
     let toml_vault_path = tmp.display().to_string().replace('\\', "\\\\");
     fs::write(
         tmp.join(".tkmd.toml"),
@@ -2765,7 +2625,6 @@ fn test_board_hooks_table_is_dropped_even_when_malformed() {
     assert!(store.config.hooks.ignored_board_table);
     assert!(store.config.hooks.on_done.is_none());
 
-    // A [hooks] table without on_done is still reported as ignored.
     fs::write(
         tmp.join(".tkmd.toml"),
         format!(
@@ -2798,7 +2657,6 @@ fn test_hook_runs_even_when_event_log_fails() {
     store
         .add_task("Log fails @ken", None, vec![], None, None)
         .unwrap();
-    // Make the event log unwritable: a directory where the file should be.
     let events = store.tasks_path.join(".events.jsonl");
     let _ = fs::remove_file(&events);
     fs::create_dir_all(&events).unwrap();
@@ -2885,7 +2743,6 @@ fn test_publish_new_file_never_replaces_and_leaves_no_temp_files() {
         publish_new_file(&cfg, "first = 1\n").unwrap(),
         Published::Created
     );
-    // A second writer, e.g. a parallel first run, finds the config and must not replace it.
     assert_eq!(
         publish_new_file(&cfg, "second = 2\n").unwrap(),
         Published::AlreadyThere
@@ -2918,7 +2775,6 @@ fn test_parallel_publishers_agree_on_one_complete_config() {
             let text = body(i);
             std::thread::spawn(move || {
                 let r = publish_new_file(&cfg, &text).unwrap();
-                // Every thread, winner or not, reads one complete config.
                 (r, read_config_file(&cfg).unwrap().vault_path)
             })
         })
@@ -2965,7 +2821,6 @@ fn test_find_task_not_found_names_searched_boards_and_hints() {
         is_uninitialized_local: false,
     };
 
-    // 1. Global-only (Auto outside any repo with ./tasks)
     let global_only = make_store(&global_dir, CardScope::Global, ScopeSelection::Auto);
     let err = global_only.find_task("23").unwrap_err().to_string();
     assert!(err.contains("Task '23' not found"), "{err}");
@@ -2975,7 +2830,6 @@ fn test_find_task_not_found_names_searched_boards_and_hints() {
     );
     assert!(err.contains("cd") && err.contains("-A"), "{err}");
 
-    // 2. Local-only (-L) with a peer that must NOT be searched
     let mut local_only = make_store(&local_dir, CardScope::Local, ScopeSelection::Local);
     local_only.peer = Some(Box::new(make_store(
         &global_dir,
@@ -2993,7 +2847,6 @@ fn test_find_task_not_found_names_searched_boards_and_hints() {
     );
     assert!(err_l.contains("-G") && err_l.contains("-A"), "{err_l}");
 
-    // 3. Auto with local + global peer: reports both searched boards
     let mut both = make_store(&local_dir, CardScope::Local, ScopeSelection::Auto);
     both.peer = Some(Box::new(make_store(
         &global_dir,
@@ -3023,10 +2876,8 @@ fn test_stale_eval_days_flags_old_pending_close_receipts() {
         .submit_for_review(&card.meta.id, "claude", Some("ready"), None)
         .unwrap();
 
-    // Fresh submission is not stale under default 7-day threshold
     assert_eq!(receipt::stale_eval_days(&reviewed, 7), None);
 
-    // Backdate receipt by 30 days
     let old_ts = (chrono::Utc::now() - chrono::Duration::days(30)).to_rfc3339();
     reviewed.meta.receipt.as_mut().unwrap().submitted_at = old_ts;
     let stale = receipt::stale_eval_days(&reviewed, 7);
@@ -3035,10 +2886,8 @@ fn test_stale_eval_days_flags_old_pending_close_receipts() {
         "expected >=29d, got {stale:?}"
     );
 
-    // Threshold 0 disables the check
     assert_eq!(receipt::stale_eval_days(&reviewed, 0), None);
 
-    // Non-pending-close status is never flagged
     reviewed.meta.status = TaskStatus::Done;
     assert_eq!(receipt::stale_eval_days(&reviewed, 7), None);
 
@@ -3049,7 +2898,6 @@ fn test_stale_eval_days_flags_old_pending_close_receipts() {
 fn test_ships_to_roundtrip_and_git_ref_check() {
     let (store, tmp) = hook_store("ships-to", CardScope::Local, Hooks::default());
 
-    // Initialize a small git repo in `tmp` with two diverged branches: `main` and `work`
     let git = |args: &[&str]| {
         let out = Command::new("git")
             .arg("-C")
@@ -3071,7 +2919,6 @@ fn test_ships_to_roundtrip_and_git_ref_check() {
     git(&["add", "a.txt"]);
     git(&["commit", "-m", "base commit"]);
 
-    // Add card with ships_to = main
     let card = store
         .add_task_with_ships_to(
             "p1 Feature",
@@ -3084,11 +2931,9 @@ fn test_ships_to_roundtrip_and_git_ref_check() {
         .unwrap();
     assert_eq!(card.meta.ships_to.as_deref(), Some("main"));
 
-    // On main, HEAD is merged into main
     let desc_merged = receipt::describe_ships_to(&store, "main");
     assert!(desc_merged.contains("HEAD merged"), "{desc_merged}");
 
-    // Move HEAD onto an unmerged branch commit: now HEAD is not in `main`
     git(&["checkout", "-b", "work"]);
     fs::write(tmp.join("a.txt"), "work\n").unwrap();
     git(&["add", "a.txt"]);
@@ -3100,13 +2945,11 @@ fn test_ships_to_roundtrip_and_git_ref_check() {
     );
     assert!(desc_unmerged.contains("base commit"), "{desc_unmerged}");
 
-    // URL targets pass through untouched
     assert_eq!(
         receipt::describe_ships_to(&store, "https://github.com/ktreharrison/tkmd/pull/99"),
         "https://github.com/ktreharrison/tkmd/pull/99"
     );
 
-    // Updating ships_to on a pending-close card must NOT invalidate the receipt
     let reviewed = store
         .submit_for_review(&card.meta.id, "claude", None, None)
         .unwrap();
@@ -3245,11 +3088,6 @@ fn test_init_obsidian_preserves_existing_types_json_keys() {
 
 #[test]
 fn test_init_obsidian_creates_types_json_when_missing() {
-    // `.obsidian` already exists (the vault was opened in Obsidian once) but `types.json`
-    // does not -- the first-run case the `existed` flag in `init_workspace` is built to
-    // handle. This is the only obsidian test that does NOT pre-create `types.json`, so it's
-    // the only one where `lock_path_for` sees a path that is not yet a file but does have an
-    // extension (every other test here locks a `types.json` that already exists).
     let tmp = std::env::temp_dir().join(format!(
         "tkmd-test-missing-types-json-{}",
         std::process::id()
@@ -3292,8 +3130,6 @@ fn test_init_local_refuses_existing_legacy_config_without_force() {
     ));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
-    // The repo's documented legacy name (issue #13, Repro A): a project already governed by
-    // `.taskmd.toml` must not get a silently diverging `.tkmd.toml` written over it.
     let legacy_path = tmp.join(".taskmd.toml");
     fs::write(&legacy_path, "default_owner = \"ken\"\n").unwrap();
 

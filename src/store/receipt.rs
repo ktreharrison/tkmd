@@ -8,10 +8,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Most files an eval command may pin (anything beyond is ignored).
 const MAX_EVAL_INPUTS: usize = 32;
 
-/// Whole days elapsed since a card's review receipt was submitted, if present and parseable.
 pub fn receipt_age_days(card: &TaskCard) -> Option<i64> {
     let submitted_at = card.meta.receipt.as_ref()?.submitted_at.as_str();
     let dt = chrono::DateTime::parse_from_rfc3339(submitted_at).ok()?;
@@ -19,8 +17,6 @@ pub fn receipt_age_days(card: &TaskCard) -> Option<i64> {
     Some(elapsed.num_days().max(0))
 }
 
-/// If `card` is `pending-close` and its review receipt is at least `threshold_days` old,
-/// returns the age in whole days. `threshold_days == 0` disables the check.
 pub fn stale_eval_days(card: &TaskCard, threshold_days: u64) -> Option<i64> {
     if threshold_days == 0 || card.meta.status != TaskStatus::PendingClose {
         return None;
@@ -29,9 +25,6 @@ pub fn stale_eval_days(card: &TaskCard, threshold_days: u64) -> Option<i64> {
     (days >= threshold_days as i64).then_some(days)
 }
 
-/// Describe a card's `ships_to` target (`origin/main`, a PR/CR URL, etc.) for display at sign-off.
-/// For git refs inside a git workspace, checks whether local `HEAD` is an ancestor of the ref and
-/// includes the ref's latest commit summary so diverged or rebased worktrees stand out.
 pub fn describe_ships_to(store: &TaskStore, target: &str) -> String {
     let target = target.trim();
     if target.starts_with("http://") || target.starts_with("https://") {
@@ -85,7 +78,6 @@ fn is_executable(_path: &Path) -> bool {
     false
 }
 
-/// How the check moved from `(old_eval, old_inputs)` to `(new_eval, new_inputs)`, or `None`.
 pub(crate) fn describe_check_change(
     old_eval: Option<&str>,
     old_inputs: &std::collections::BTreeMap<String, String>,
@@ -115,7 +107,6 @@ pub(crate) fn describe_check_change(
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 
-/// Run `git -C <dir> <args>`, optionally against a throwaway index. `None` on any failure.
 pub(crate) fn git_output(dir: &Path, args: &[&str], index: Option<&Path>) -> Option<String> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(dir).args(args);
@@ -129,7 +120,6 @@ pub(crate) fn git_output(dir: &Path, args: &[&str], index: Option<&Path>) -> Opt
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// Deterministic in-process content fingerprint + executable bit (works without `git` on PATH).
 fn hash_file_pin(path: &Path) -> Option<(String, Vec<u8>)> {
     let bytes = fs::read(path).ok()?;
     let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
@@ -147,8 +137,6 @@ fn hash_file_pin(path: &Path) -> Option<(String, Vec<u8>)> {
     ))
 }
 
-/// Extract candidate file tokens referenced by a shell command or script body (`source <file>`,
-/// `. <file>`, or relative path tokens inside the workspace).
 fn extract_script_references(text: &str, script_dir: Option<&Path>, root: &Path) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     for raw_line in text.lines() {
@@ -178,9 +166,6 @@ fn extract_script_references(text: &str, script_dir: Option<&Path>, root: &Path)
 }
 
 impl TaskStore {
-    /// Content hashes and executable bits of the workspace files an eval command names
-    /// (`sh scripts/check.sh` pins `scripts/check.sh`), plus any workspace files those scripts
-    /// transitively source or reference. Computed in-process so it never depends on `git` on PATH.
     pub fn eval_inputs(&self, eval: Option<&str>) -> std::collections::BTreeMap<String, String> {
         let mut out = std::collections::BTreeMap::new();
         let Some(eval) = eval.filter(|e| !e.trim().is_empty()) else {
@@ -211,12 +196,7 @@ impl TaskStore {
             {
                 continue;
             }
-            // Keyed with `/` regardless of OS: the eval command that names this file is a shell
-            // command (`sh scripts/check.sh`), always `/`-separated, and this key is persisted
-            // on the card so a pin made on one OS still matches a re-check on another. Windows'
-            // own canonicalize()/strip_prefix() round-trips through `\`, which `to_string_lossy`
-            // would otherwise surface verbatim (found by this project's own windows-latest CI
-            // run, issues #20/#17's round-7 bug-bash).
+            // Normalize Windows backslashes so shell-referenced eval keys match cross-platform.
             let rel = canon
                 .strip_prefix(&root_canon)
                 .map(|r| r.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"))
@@ -229,7 +209,6 @@ impl TaskStore {
                 continue;
             };
             out.insert(rel, pin);
-            // If this pinned file is a text script (<256 KB), scan it for sourced/referenced files.
             if bytes.len() <= 256 * 1024
                 && let Ok(script_text) = std::str::from_utf8(&bytes)
             {
@@ -242,7 +221,6 @@ impl TaskStore {
         out
     }
 
-    /// How the task's check changed since it was pinned at claim (or `tk auto`), if it did.
     pub fn check_change(&self, card: &TaskCard) -> Option<String> {
         card.meta.check_pinned_at.as_ref()?;
         describe_check_change(
@@ -253,15 +231,10 @@ impl TaskStore {
         )
     }
 
-    /// Git tree hash of the working tree that evals run in, excluding the task cards themselves
-    /// (they change on every transition). Built with a throwaway index, so the user's index and
-    /// refs are untouched. `None` outside a git repo, or when the cards are the repo root.
     pub fn worktree_snapshot(&self) -> Option<String> {
         self.snapshot_with_note().0
     }
 
-    /// The snapshot, or the reason there is none (stored on the receipt so it never looks
-    /// stronger than its evidence).
     pub fn snapshot_with_note(&self) -> (Option<String>, Option<String>) {
         let dir = Path::new(&self.config.vault_path);
         if Command::new("git").arg("--version").output().is_err() {
@@ -300,8 +273,6 @@ impl TaskStore {
         }
     }
 
-    /// Submits a task to `pending-close`. Runs `eval` under the card lock; a failing eval blocks
-    /// the transition. Records a `ReviewReceipt` binding the pass to the exact output snapshot.
     pub fn submit_for_review(
         &self,
         query: &str,
@@ -352,7 +323,6 @@ impl TaskStore {
         }
 
         let prev = card.meta.status.as_str().to_string();
-        // Snapshot before and after the eval: the receipt must describe what the eval tested.
         let (before, _) = self.snapshot_with_note();
         let (passed, eval_out) = self.eval_card(&mut card, actor)?;
         if !passed {
@@ -452,7 +422,6 @@ impl TaskStore {
         Self::sync_card_sessions(&mut card);
 
         if auto_accept {
-            // The human approved this exact check in advance; its pass is the sign-off.
             let today = Local::now().format("%Y-%m-%d").to_string();
             card.meta.status = TaskStatus::Done;
             card.meta.approval = Some("auto:eval".to_string());
@@ -465,7 +434,6 @@ impl TaskStore {
                 self.config.default_owner
             );
             self.write_card(&card)?;
-            // The card is done from here on: run its follow-ups even if a later step fails.
             let logged = self.log_event(
                 &card.meta.id,
                 "auto-accepted",
@@ -498,8 +466,6 @@ impl TaskStore {
         Ok(card)
     }
 
-    /// Approve a task's current eval for auto-acceptance: when the owner submits and this exact
-    /// check passes, the task closes without a manual sign-off. Human-only (`Interactive`).
     pub fn approve_eval(&self, query: &str, approval: Approval) -> Result<TaskCard> {
         if approval == Approval::Untrusted {
             bail!(
@@ -525,7 +491,6 @@ impl TaskStore {
             );
         };
         card.meta.approved_eval = Some(eval.clone());
-        // Approving the check is also the human blessing it as the task's contract.
         let inputs = self.eval_inputs(Some(&eval));
         card.meta.approved_eval_inputs = inputs.clone();
         card.meta.claimed_eval = Some(eval.clone());
@@ -554,7 +519,6 @@ impl TaskStore {
         Ok(card)
     }
 
-    /// Turn auto-accept off: the task goes back to manual sign-off. Anyone may revoke.
     pub fn revoke_eval_approval(&self, query: &str) -> Result<TaskCard> {
         let found = self.find_task(query)?;
         let _lock = Self::lock_card(Path::new(&found.path))?;
@@ -582,15 +546,10 @@ impl TaskStore {
         Ok(card)
     }
 
-    /// Completes a task as an untrusted caller (agents, MCP, scripts).
-    /// Built-in guardrail: this can only ever submit for review, never mark `done`.
     pub fn complete_task(&self, query: &str, actor: &str, note: Option<&str>) -> Result<TaskCard> {
         self.complete_task_with(query, actor, note, Approval::Untrusted)
     }
 
-    /// Completes a task (`status: done`) when `approval` is a human sign-off.
-    /// `Untrusted` callers are redirected to `pending-close`, and refused if the task is already there.
-    /// Approving `pending-close` work requires the review receipt to still match the output.
     pub fn complete_task_with(
         &self,
         query: &str,
@@ -601,9 +560,6 @@ impl TaskStore {
         self.complete_task_confirmed(query, actor, note, approval, None, false)
     }
 
-    /// Like `complete_task_with`, but refuses if the card's review receipt is no longer the one
-    /// the human was shown (`expected`), e.g. because an agent re-submitted during the prompt.
-    /// Every decision is made on the card as read under its lock.
     pub fn complete_task_confirmed(
         &self,
         query: &str,
@@ -643,7 +599,6 @@ impl TaskStore {
             return self.submit_for_review(query, actor, note, None);
         }
 
-        // Agent-owned work goes through review first, even when a human closes it.
         if !card.meta.owner.eq_ignore_ascii_case(&owner)
             && card.meta.status != TaskStatus::PendingClose
             && !matches!(card.meta.status, TaskStatus::Done | TaskStatus::Archived)
@@ -748,7 +703,6 @@ impl TaskStore {
             }
         }
 
-        // Captured before the eval runs: a direct close has no receipt to carry it.
         let changed_since_claim =
             card.meta.status != TaskStatus::PendingClose && self.check_change(&card).is_some();
         let (passed, eval_out) = self.eval_card(&mut card, &owner)?;
@@ -778,7 +732,6 @@ impl TaskStore {
         card.meta.status = TaskStatus::Done;
         card.meta.updated = today.clone();
         card.meta.approval = Some(approval_label.clone());
-        // Check off DoD items in body when completed
         card.body = card.body.replace("- [ ] ", "- [x] ");
         let summary_suffix = match note {
             Some(n) if !n.trim().is_empty() => {
@@ -802,7 +755,6 @@ impl TaskStore {
         );
 
         self.write_card(&card)?;
-        // The card is done from here on: run its follow-ups even if a later step fails.
         let logged = self.log_event(
             &card.meta.id,
             "completed",

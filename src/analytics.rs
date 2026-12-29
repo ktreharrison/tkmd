@@ -46,14 +46,8 @@ pub struct CpmAnalysis {
     pub summary_short: String,
     pub summary_long: String,
     pub schedule: Vec<CpmTaskSchedule>,
-    /// Same signal `tk dep --dsm` already renders as "Circular Deadlocks Detected": a task
-    /// depends on one that would sort into a later DSM column. A CPM schedule is undefined on
-    /// such a graph (issues #15, #17), so every numeric/rendered view carries this too, not
-    /// only `--dsm`.
     #[serde(default)]
     pub has_cycle: bool,
-    /// Human-readable `"<dependent> depends on later <blocker>"` for each edge `has_cycle`
-    /// flagged. Empty when `has_cycle` is false.
     #[serde(default)]
     pub cycle_edges: Vec<String>,
 }
@@ -141,7 +135,6 @@ pub fn format_duration_concise(secs: u64) -> String {
     }
 }
 
-/// Render-time sanitization and terminal column width helpers shared across CLI and analytics.
 fn char_display_width(c: char) -> usize {
     let cp = c as u32;
     if matches!(
@@ -219,7 +212,6 @@ pub(crate) fn pad_vis(s: &str, cols: usize) -> String {
     }
 }
 
-/// Render `tk history [id]` (alias `tk h`) — chronological event timeline with step deltas.
 #[derive(Debug, Clone, Serialize)]
 pub struct HistoryEntryJson {
     pub timestamp: String,
@@ -247,7 +239,6 @@ fn collect_history_rows(store: &TaskStore, id_filter: Option<&str>) -> Result<Ve
         }
     });
 
-    // Track previous timestamp per task to compute step duration (+5m 04s)
     let mut prev_ts_by_task: HashMap<String, DateTime<FixedOffset>> = HashMap::new();
     let mut rows = Vec::new();
 
@@ -325,7 +316,6 @@ pub fn print_history(
         slice.len()
     );
 
-    // Fixed columns: TIME (11) + ID (6) + ACTION (13) + ACTOR (8) + DELTA (8) + borders (19) = 65
     let title_w = term_w.saturating_sub(66).max(12);
     let title_bar = "─".repeat(title_w + 2);
     let title_hdr_pad = " ".repeat(title_w.saturating_sub(5));
@@ -420,7 +410,6 @@ pub struct StatsReport {
     pub completion_time_tpm90_secs: Option<i64>,
 }
 
-/// Compute telemetry statistics from cards and event history at a fixed reference timestamp.
 pub fn compute_stats_from_data(
     cards: &[TaskCard],
     events: &[TaskEvent],
@@ -463,16 +452,15 @@ pub fn compute_stats_from_data(
         }
     }
 
-    // 2. Compute Durations, Wait Times & Completion Metrics from `.events.jsonl`
     let mut created_at: HashMap<String, DateTime<FixedOffset>> = HashMap::new();
     let mut claimed_at: HashMap<String, DateTime<FixedOffset>> = HashMap::new();
     let mut review_at: HashMap<String, DateTime<FixedOffset>> = HashMap::new();
 
-    let mut queue_waits: Vec<i64> = Vec::new(); // created -> claimed
-    let mut active_durations: Vec<i64> = Vec::new(); // claimed -> pending-close (or done)
-    let mut completed_review_waits: Vec<i64> = Vec::new(); // historical pending-close -> done
-    let mut active_review_waits: Vec<i64> = Vec::new(); // currently pending-close -> now
-    let mut completion_times: Vec<i64> = Vec::new(); // created/claimed -> completed
+    let mut queue_waits: Vec<i64> = Vec::new();
+    let mut active_durations: Vec<i64> = Vec::new();
+    let mut completed_review_waits: Vec<i64> = Vec::new();
+    let mut active_review_waits: Vec<i64> = Vec::new();
+    let mut completion_times: Vec<i64> = Vec::new();
 
     let mut eval_runs = 0usize;
     let mut eval_passes = 0usize;
@@ -509,7 +497,6 @@ pub fn compute_stats_from_data(
                 } else if let Some(cl_ts) = claimed_at.get(&ev.id) {
                     active_durations.push((ts - *cl_ts).num_seconds().max(0));
                 }
-                // Lead Time / MTTC: from created_at (or claimed_at) to completed
                 if let Some(c_ts) = created_at.get(&ev.id).or_else(|| claimed_at.get(&ev.id)) {
                     completion_times.push((ts - *c_ts).num_seconds().max(0));
                 }
@@ -518,7 +505,6 @@ pub fn compute_stats_from_data(
         }
     }
 
-    // Track active waiting age for tasks currently in `pending-close` separately from historical completed waits
     for c in cards {
         if c.meta.status == TaskStatus::PendingClose
             && let Some(rev_ts) = review_at.get(&c.meta.id)
@@ -590,7 +576,6 @@ pub fn compute_stats_from_data(
     }
 }
 
-/// Render `tk stats --json` as structured telemetry JSON.
 pub fn print_stats_json(store: &TaskStore) -> Result<()> {
     let cards = store.list_all()?;
     let events = store.read_events()?;
@@ -599,7 +584,6 @@ pub fn print_stats_json(store: &TaskStore) -> Result<()> {
     print_json_value(&report, false)
 }
 
-/// Render `tk stats` (alias `tk st`) — Queueing metrics, durations, splits, eval yield, and insights.
 pub fn print_stats(store: &TaskStore, term_w: usize) -> Result<()> {
     let cards = store.list_all()?;
     let events = store.read_events()?;
@@ -629,7 +613,6 @@ pub fn print_stats(store: &TaskStore, term_w: usize) -> Result<()> {
         .map(format_duration_secs)
         .unwrap_or_else(|| "n/a".to_string());
 
-    // Mean, P50, P90, and TPM90 execution durations
     let active_p50 = report
         .active_duration_p50_secs
         .map(format_duration_secs)
@@ -643,7 +626,6 @@ pub fn print_stats(store: &TaskStore, term_w: usize) -> Result<()> {
         .map(format_duration_secs)
         .unwrap_or_else(|| "n/a".to_string());
 
-    // Mean Time to Complete (MTTC / Lead Time)
     let mttc_mean = report
         .completion_time_mean_secs
         .map(format_duration_secs)
@@ -675,8 +657,6 @@ pub fn print_stats(store: &TaskStore, term_w: usize) -> Result<()> {
     let owner_counts = report.owner_counts;
     let cat_counts = report.category_counts;
 
-    // Little's Law calculation: L = λ * W
-    // Average Cycle Time (W) = Active Execution Duration + Historical Sign-Off Wait Time (or active if none closed)
     let review_w_for_law = report
         .completed_review_wait_mean_secs
         .or(report.active_review_wait_mean_secs);
@@ -720,7 +700,6 @@ pub fn print_stats(store: &TaskStore, term_w: usize) -> Result<()> {
     println!("\n{BOLD}📊 TKMD TELEMETRY & HARNESS ANALYTICS{RESET}");
     println!("{DIM}{divider}{RESET}");
 
-    // Section 1: Counts & Queue State
     println!(
         "{BOLD}1. Queue & Status Breakdown{RESET} {DIM}(Total: {total} · Active WIP L = {active_wip}){RESET}"
     );
@@ -728,7 +707,6 @@ pub fn print_stats(store: &TaskStore, term_w: usize) -> Result<()> {
         "   {AQUA}○ ready:{RESET} {BOLD}{rdy}{RESET}   {ORANGE}● in-progress:{RESET} {BOLD}{wip}{RESET}   {PURPLE}◐ pending-close:{RESET} {BOLD}{rev}{RESET}   {RED}✖ blocked:{RESET} {BOLD}{blk}{RESET}   {GREEN}✓ done:{RESET} {BOLD}{don}{RESET}"
     );
 
-    // Section 2: Durations & Wait Times (Little's Law: L = λW)
     println!("\n{BOLD}2. Flow & Queueing Timings (Little's Law: L = λW · Wall-Clock){RESET}");
     println!(
         "   • {DIM}Little's Law Model:{RESET}         {BOLD}{AQUA}{}{RESET}",
@@ -748,7 +726,6 @@ pub fn print_stats(store: &TaskStore, term_w: usize) -> Result<()> {
         "   • {BOLD}Mean Time to Complete (MTTC){RESET}:        mean {GREEN}{mttc_mean}{RESET} {DIM}· P50: {mttc_p50} · P90: {mttc_p90} · TPM90: {mttc_tpm90}{RESET}"
     );
 
-    // Section 3: Human vs. Agent Split
     println!("\n{BOLD}3. Human vs. AI Agent Split{RESET}");
     let mut owners_vec: Vec<_> = owner_counts.into_iter().collect();
     owners_vec.sort_by_key(|a| std::cmp::Reverse(a.1));
@@ -769,7 +746,6 @@ pub fn print_stats(store: &TaskStore, term_w: usize) -> Result<()> {
         );
     }
 
-    // Section 4: Category / Project Split
     println!("\n{BOLD}4. Category & Project Split{RESET}");
     let mut cats_vec: Vec<_> = cat_counts.into_iter().collect();
     cats_vec.sort_by_key(|a| std::cmp::Reverse(a.1));
@@ -783,7 +759,6 @@ pub fn print_stats(store: &TaskStore, term_w: usize) -> Result<()> {
         );
     }
 
-    // Section 5: Verification & Eval Yield
     println!("\n{BOLD}5. Verification & Eval Gate Yield{RESET}");
     println!("   • {BOLD}Eval Success Rate:{RESET}   {GREEN}{eval_rate}{RESET}");
     println!(
@@ -799,7 +774,6 @@ pub fn print_stats(store: &TaskStore, term_w: usize) -> Result<()> {
         (with_dod as f64 / total as f64) * 100.0
     );
 
-    // Section 6: Insights & Opportunities
     println!("\n{BOLD}6. 💡 Actionable Insights & Opportunities{RESET}");
     if rev > 0 {
         println!(
@@ -826,7 +800,6 @@ pub fn print_stats(store: &TaskStore, term_w: usize) -> Result<()> {
     Ok(())
 }
 
-/// Interactive (`fzf --ansi` + `bat` preview) or inline Rust fuzzy search (`tk f [query]`).
 pub fn run_fuzzy_finder(
     store: &TaskStore,
     query: &[String],
@@ -837,7 +810,6 @@ pub fn run_fuzzy_finder(
 ) -> Result<()> {
     let q_str = query.join(" ");
 
-    // If the user gave a query without `-i`, `-e`, or `-o`, show matching cards directly in the responsive table!
     if !q_str.trim().is_empty() && !interactive && !edit && !open {
         let matches = store.fuzzy_search(&q_str)?;
         if matches.is_empty() {
@@ -853,7 +825,6 @@ pub fn run_fuzzy_finder(
         return Ok(());
     }
 
-    // Interactive mode via `fzf` + `bat` preview (if `fzf` is installed)
     let cards = store.fuzzy_search(&q_str)?;
     if cards.is_empty() {
         println!("{DIM}  No tasks found.{RESET}");
@@ -915,7 +886,6 @@ pub fn run_fuzzy_finder(
             }
         }
         Err(_) => {
-            // Fallback if `fzf` is not installed
             print_table(store, &cards);
         }
     }
@@ -974,10 +944,6 @@ pub fn compute_cpm(all_cards: &[TaskCard]) -> CpmAnalysis {
             }
         }
     }
-    // `card_map`/`in_degree` are HashMaps, so without this, which of several tied, mutually
-    // independent tasks gets enqueued (and so ordered) first would vary run to run with nothing
-    // in the store changed (issue #19). Sorting every adjacency list by task ID makes each tie
-    // break the same way every time.
     for v in succs.values_mut() {
         v.sort();
     }
@@ -986,10 +952,6 @@ pub fn compute_cpm(all_cards: &[TaskCard]) -> CpmAnalysis {
     for id in &node_ids {
         in_degree.insert(id.clone(), preds.get(id).map_or(0, |p| p.len()));
     }
-    // A `BTreeSet`, not a FIFO queue: a node that only becomes ready after an earlier pop (its
-    // last blocker just finished) must still slot in by task ID among whatever is already
-    // waiting, not just get appended after it — a plain FIFO only sorts ties *within* one
-    // node's own successor batch, not across batches from different parents (issue #19).
     let mut queue: std::collections::BTreeSet<String> = in_degree
         .iter()
         .filter(|(_, deg)| **deg == 0)
@@ -1011,12 +973,6 @@ pub fn compute_cpm(all_cards: &[TaskCard]) -> CpmAnalysis {
         }
     }
 
-    // Kahn's algorithm's own termination signal: a node whose in-degree never reaches 0 is
-    // part of a cycle, or depends on one — the same set `--dsm`'s row/column scan exists to
-    // find, computed here as a side effect of the sort above instead of a second O(n²) pass
-    // over every task pair (issues #15, #17; sourcery findings on correctness and complexity).
-    // Unlike a same-id-sorted-column heuristic, this only fires on an *actual* cycle: a task
-    // legitimately depending on a later-created task, with no path back, is never flagged.
     let resolved: std::collections::HashSet<String> = topo_order.iter().cloned().collect();
     let has_cycle = topo_order.len() < node_ids.len();
     let cycle_edges: Vec<String> = if has_cycle {
@@ -1157,8 +1113,6 @@ pub fn compute_cpm(all_cards: &[TaskCard]) -> CpmAnalysis {
     }
 }
 
-/// Format the critical path so `➔` only connects actual dependency edges.
-/// Independent parallel critical tasks are separated by `, `.
 pub fn format_critical_path(critical_path: &[String], schedule: &[CpmTaskSchedule]) -> String {
     if critical_path.is_empty() {
         return "None".to_string();
@@ -1191,7 +1145,6 @@ pub fn format_critical_path(critical_path: &[String], schedule: &[CpmTaskSchedul
         return critical_path.join(", ");
     }
 
-    // Order successors deterministically by their appearance in `critical_path`.
     let order: HashMap<&str, usize> = critical_path
         .iter()
         .enumerate()
@@ -1235,7 +1188,6 @@ pub fn format_critical_path(critical_path: &[String], schedule: &[CpmTaskSchedul
         }
     }
 
-    // Enumerate every maximal directed path starting from roots (zero critical predecessors).
     for id in critical_path {
         let start = id.as_str();
         if *in_deg.get(start).unwrap_or(&0) == 0 {
@@ -1252,7 +1204,6 @@ pub fn format_critical_path(critical_path: &[String], schedule: &[CpmTaskSchedul
         }
     }
 
-    // Cover any remaining cyclic components with no zero-in-degree root.
     for id in critical_path {
         let start = id.as_str();
         if !reached.contains(start) {
@@ -1464,7 +1415,7 @@ pub fn colorize_json(s: &str) -> String {
             i += 1;
             while i < n {
                 if chars[i] == '\\' {
-                    i += 2; // skip escape sequence
+                    i += 2;
                 } else if chars[i] == '"' {
                     i += 1;
                     break;
@@ -1474,7 +1425,6 @@ pub fn colorize_json(s: &str) -> String {
             }
             let str_val: String = chars[start..i].iter().collect();
 
-            // Look ahead to see if ':' follows (ignoring whitespace)
             let mut j = i;
             while j < n && chars[j].is_whitespace() {
                 j += 1;
@@ -1482,11 +1432,11 @@ pub fn colorize_json(s: &str) -> String {
             let is_key = j < n && chars[j] == ':';
 
             if is_key {
-                out.push_str("\x1b[1;36m"); // Bold Cyan for keys
+                out.push_str("\x1b[1;36m");
                 out.push_str(&str_val);
                 out.push_str("\x1b[0m");
             } else {
-                out.push_str("\x1b[38;2;152;195;121m"); // Green for string values
+                out.push_str("\x1b[38;2;152;195;121m");
                 out.push_str(&str_val);
                 out.push_str("\x1b[0m");
             }
@@ -1503,7 +1453,7 @@ pub fn colorize_json(s: &str) -> String {
                 i += 1;
             }
             let num_val: String = chars[start..i].iter().collect();
-            out.push_str("\x1b[38;2;209;154;102m"); // Orange/Yellow for numbers
+            out.push_str("\x1b[38;2;209;154;102m");
             out.push_str(&num_val);
             out.push_str("\x1b[0m");
         } else if ch.is_ascii_alphabetic() {
@@ -1514,12 +1464,12 @@ pub fn colorize_json(s: &str) -> String {
             let word: String = chars[start..i].iter().collect();
             match word.as_str() {
                 "true" | "false" => {
-                    out.push_str("\x1b[38;2;198;120;221m"); // Purple for booleans
+                    out.push_str("\x1b[38;2;198;120;221m");
                     out.push_str(&word);
                     out.push_str("\x1b[0m");
                 }
                 "null" => {
-                    out.push_str("\x1b[2m"); // Dim for null
+                    out.push_str("\x1b[2m");
                     out.push_str(&word);
                     out.push_str("\x1b[0m");
                 }
@@ -1557,7 +1507,6 @@ pub fn render_terminal_gantt(analysis: &CpmAnalysis, term_w: usize) {
 
     let total_secs = analysis.project_duration_seconds.max(1) as f64;
 
-    // Layout dimensions based on term_w
     let (label_w, bar_w, show_title) = if term_w >= 105 {
         let bar = (term_w.saturating_sub(55)).max(25).min(65);
         (22, bar, true)
@@ -1569,7 +1518,6 @@ pub fn render_terminal_gantt(analysis: &CpmAnalysis, term_w: usize) {
         (12, bar, false)
     };
 
-    // Time Axis Ruler
     let t0_str = "0s";
     let t_mid_secs = (total_secs / 2.0).round() as u64;
     let t_mid_str = format_duration_concise(t_mid_secs);
@@ -1603,7 +1551,6 @@ pub fn render_terminal_gantt(analysis: &CpmAnalysis, term_w: usize) {
     }
     let ruler_str: String = ruler_chars.into_iter().collect();
 
-    // Header line
     let hdr_label = if label_w >= 22 {
         format!(
             "{BOLD_WHITE}{:<7} {:<7} {:<6}{RESET}",
@@ -1617,7 +1564,6 @@ pub fn render_terminal_gantt(analysis: &CpmAnalysis, term_w: usize) {
 
     println!("  {} │ {DIM}{}{RESET}", hdr_label, ruler_str);
 
-    // Divider line
     let div_left = "─".repeat(label_w);
     let mut div_bar_chars = vec!['─'; bar_w];
     if mid_pos < bar_w {
@@ -1837,10 +1783,8 @@ pub fn render_terminal_aon(analysis: &CpmAnalysis, term_w: usize, project_filter
                 (format!("{DIM}[global]{RESET}"), 8)
             };
 
-            // Box top
             println!("  {DIM}┌{}┐{RESET}", "─".repeat(box_w.saturating_sub(2)));
 
-            // Line 1: ID, Project, Condition
             let line1_visible = t.id.chars().count() + 2 + proj_plain_len + cond_plain_len;
             let pad1 = inner_w.saturating_sub(line1_visible);
             println!(
@@ -1852,11 +1796,9 @@ pub fn render_terminal_aon(analysis: &CpmAnalysis, term_w: usize, project_filter
                 RESET
             );
 
-            // Line 2: Title
             let title_cell = pad_vis(&t.title, inner_w);
             println!("  {DIM}│{RESET} {}{} {DIM}│{RESET}", title_cell, RESET);
 
-            // Line 3: Metrics (Dur, ES, EF, Buffer, Owner)
             let es_str = format_duration_concise(t.early_start);
             let ef_str = format_duration_concise(t.early_finish);
             let metrics_str = format!(
@@ -1870,7 +1812,6 @@ pub fn render_terminal_aon(analysis: &CpmAnalysis, term_w: usize, project_filter
             let metrics_cell = pad_vis(&metrics_str, inner_w);
             println!("  {DIM}│{RESET} {}{} {DIM}│{RESET}", metrics_cell, RESET);
 
-            // Line 4: Prerequisites if any
             if !t.blocked_by.is_empty() {
                 let reqs = format!("Needs: {}", t.blocked_by.join(", "));
                 let mut reqs_sub = reqs.clone();
@@ -1889,11 +1830,9 @@ pub fn render_terminal_aon(analysis: &CpmAnalysis, term_w: usize, project_filter
                 );
             }
 
-            // Box bottom
             println!("  {DIM}└{}┘{RESET}", "─".repeat(box_w.saturating_sub(2)));
         }
 
-        // Inter-stage arrows
         if stage_idx + 1 < es_times.len() {
             let next_es = es_times[stage_idx + 1];
             let has_crit_handoff = schedule.iter().any(|pred| {
@@ -2063,14 +2002,14 @@ mod tests {
     #[test]
     fn test_compute_cpm_linear_chain() {
         let cards = vec![
-            make_test_card("tk-001", "Task 1", "2026-10-01", Some("2026-10-03"), vec![]), // 2 days
+            make_test_card("tk-001", "Task 1", "2026-10-01", Some("2026-10-03"), vec![]),
             make_test_card(
                 "tk-002",
                 "Task 2",
                 "2026-10-03",
                 Some("2026-10-06"),
                 vec!["tk-001"],
-            ), // 3 days
+            ),
         ];
         let analysis = compute_cpm(&cards);
         assert_eq!(analysis.project_duration_days, 5);
@@ -2083,31 +2022,25 @@ mod tests {
 
     #[test]
     fn test_compute_cpm_sub_day_durations() {
-        // Agent tasks: tk-001 (15m) -> tk-002 (30m) = 45m
-        // tk-003 (20m) parallel, floats by 25m
         let cards = vec![
             make_timed_card("tk-001", "Run benchmark", "15m", vec![]),
             make_timed_card("tk-002", "Analyze results", "30m", vec!["tk-001"]),
             make_timed_card("tk-003", "Scrape doc links", "20m", vec![]),
         ];
         let analysis = compute_cpm(&cards);
-        assert_eq!(analysis.project_duration_seconds, 2700); // 45m
+        assert_eq!(analysis.project_duration_seconds, 2700);
         assert_eq!(analysis.project_duration_display, "45m");
         assert_eq!(analysis.critical_path, vec!["tk-001", "tk-002"]);
 
         let t3 = analysis.schedule.iter().find(|t| t.id == "tk-003").unwrap();
-        assert_eq!(t3.duration_seconds, 1200); // 20m
-        assert_eq!(t3.buffer_seconds, 1500); // 25m buffer
+        assert_eq!(t3.duration_seconds, 1200);
+        assert_eq!(t3.buffer_seconds, 1500);
         assert_eq!(t3.buffer_display, "25m");
         assert!(!t3.is_critical);
     }
 
     #[test]
     fn test_compute_cpm_buffer_calculation() {
-        // Path A: tk-001 (1d) -> tk-003 (2d) = 3d
-        // Path B: tk-002 (5d) -> tk-003 (2d) = 7d
-        // Critical path must be tk-002 -> tk-003 (7d duration)
-        // tk-001 must have schedule buffer of 4d
         let cards = vec![
             make_test_card(
                 "tk-001",
@@ -2115,21 +2048,21 @@ mod tests {
                 "2026-10-01",
                 Some("2026-10-02"),
                 vec![],
-            ), // 1d
+            ),
             make_test_card(
                 "tk-002",
                 "Long Task",
                 "2026-10-01",
                 Some("2026-10-06"),
                 vec![],
-            ), // 5d
+            ),
             make_test_card(
                 "tk-003",
                 "Final Task",
                 "2026-10-06",
                 Some("2026-10-08"),
                 vec!["tk-001", "tk-002"],
-            ), // 2d
+            ),
         ];
         let analysis = compute_cpm(&cards);
         assert_eq!(analysis.project_duration_days, 7);
@@ -2163,9 +2096,6 @@ mod tests {
         assert!(json_str.contains("\"buffer_seconds\":345600"));
     }
 
-    /// Issue #19: several mutually independent, equal-duration tasks (no dependency edge
-    /// between any of them) must come back in the same `critical_path` order every time, not
-    /// one seeded by a fresh `HashMap`'s randomized iteration order on each call.
     #[test]
     fn test_compute_cpm_critical_path_order_is_deterministic_for_tied_independent_tasks() {
         let cards = vec![
@@ -2176,10 +2106,6 @@ mod tests {
             make_timed_card("tk-005", "E", "1h", vec![]),
             make_timed_card("tk-008", "H", "1h", vec![]),
         ];
-        // Sourcery finding: comparing `first` against a sorted clone of itself passes
-        // vacuously if `compute_cpm` ever returned an empty `critical_path` (both sides would
-        // be `[]`). Assert the real expected IDs directly so a regression that empties the
-        // path can't pass silently.
         let expected = vec!["tk-005", "tk-006", "tk-007", "tk-008", "tk-009", "tk-010"];
         let first = compute_cpm(&cards).critical_path;
         assert_eq!(
@@ -2195,9 +2121,6 @@ mod tests {
         }
     }
 
-    /// Sourcery finding: the old id-ordering heuristic treated *any* lower-id task depending on
-    /// a higher-id one as a cycle. A task legitimately added to depend on a task created after
-    /// it, with no path back, is a normal acyclic schedule and must never be flagged.
     #[test]
     fn test_compute_cpm_does_not_flag_a_later_task_dependency_as_a_cycle() {
         let cards = vec![
@@ -2213,14 +2136,8 @@ mod tests {
         assert!(analysis.cycle_edges.is_empty());
     }
 
-    /// Issues #15/#17: `--dsm` already flags a task depending on a later-id task as a likely
-    /// cycle; `compute_cpm` (and so every view built on it — `--cpm`/`--json`/`--gantt`/`--aon`/
-    /// `summary`/`task_cpm`) must carry that same signal instead of emitting a confident
-    /// schedule with no hint anything is wrong.
     #[test]
     fn test_compute_cpm_flags_the_same_cycle_dsm_detects() {
-        // tk-002 -> tk-004 -> tk-003 -> tk-002 (the issue's own repro shape): a hand-edited
-        // `blocked_by` cycle that `tk dep --needs` would never let a user create normally.
         let cyclic = vec![
             make_timed_card("tk-001", "A", "30m", vec![]),
             make_timed_card("tk-002", "B", "1h", vec!["tk-001", "tk-004"]),
@@ -2241,8 +2158,6 @@ mod tests {
             analysis.cycle_edges
         );
 
-        // A normal, acyclic chain must not be flagged — this is the common case and must stay
-        // clean, not just the cyclic case catching something.
         let acyclic = vec![
             make_timed_card("tk-010", "A", "30m", vec![]),
             make_timed_card("tk-011", "B", "1h", vec!["tk-010"]),
@@ -2467,11 +2382,9 @@ mod tests {
         };
 
         let events = vec![
-            // tk-001 waited 60s in pending-close before being completed
             make_ev("2026-10-01T10:00:00Z", "created", "tk-001"),
             make_ev("2026-10-01T10:05:00Z", "pending-close", "tk-001"),
             make_ev("2026-10-01T10:06:00Z", "completed", "tk-001"),
-            // tk-002 entered pending-close 2 hours before `now` and is still waiting
             make_ev("2026-10-01T10:00:00Z", "created", "tk-002"),
             make_ev("2026-10-01T11:00:00Z", "pending-close", "tk-002"),
         ];

@@ -1,27 +1,16 @@
-//! `[hooks]`: user-configured commands tkmd runs after lifecycle events.
-//!
-//! Hooks come only from the user config (`~/.config/tkmd/config.toml`). A board's own
-//! `.tkmd.toml` is shared and cloned with the board, so tkmd never runs a hook it sets.
-
 use super::eval::{Stragglers, run_with_timeout_input};
 use super::*;
 use crate::model::TaskCard;
 use serde::Serialize;
 
-/// What happened when tkmd tried to run a hook.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookOutcome {
-    /// No hook is configured in the user config.
     NotConfigured,
-    /// The hook exited `0`.
     Ran,
-    /// The hook could not start or exited non-zero; the text says why.
     Failed(String),
-    /// The hook outlived `hook_timeout_secs` and was killed.
     TimedOut(u64),
 }
 
-/// JSON written to an `on_done` hook's stdin.
 #[derive(Debug, Serialize)]
 struct DoneHookPayload<'a> {
     event: &'static str,
@@ -36,12 +25,9 @@ struct DoneHookPayload<'a> {
     board: &'a str,
 }
 
-/// Lines of hook stderr shown when a hook fails.
 const HOOK_STDERR_LINES: usize = 5;
 
 impl TaskStore {
-    /// The hooks from the user's own config: this store's when it is the global store, else
-    /// its global peer's. A local board's `[hooks]` table is never used.
     pub(crate) fn user_hooks(&self) -> Option<&Hooks> {
         match self.scope {
             CardScope::Global => Some(&self.config.hooks),
@@ -49,8 +35,6 @@ impl TaskStore {
         }
     }
 
-    /// The root of the board a card lives on (the global peer for a global card seen from a
-    /// local store), as an absolute path with `~/` expanded.
     fn board_root_for(&self, card: &TaskCard) -> PathBuf {
         let root = match (&self.peer, card.scope, self.scope) {
             (Some(peer), CardScope::Global, CardScope::Local) => &peer.config.vault_path,
@@ -59,7 +43,6 @@ impl TaskStore {
         absolute(root)
     }
 
-    /// Run the user's `on_done` hook for a card that just became `done`.
     pub(crate) fn run_on_done_hook(&self, card: &TaskCard) -> HookOutcome {
         let Some(hooks) = self.user_hooks() else {
             return HookOutcome::NotConfigured;
@@ -148,8 +131,6 @@ impl TaskStore {
     }
 }
 
-/// `path` with a leading `~/` expanded and made absolute against the current directory, so a
-/// hook that runs in the board's root still gets paths that point at the right files.
 pub(crate) fn absolute(path: &str) -> PathBuf {
     let expanded = match path.strip_prefix("~/") {
         Some(rest) => PathBuf::from(home_dir()).join(rest),
