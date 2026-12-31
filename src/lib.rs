@@ -41,6 +41,7 @@ const BOLD_WHITE: Ansi = Ansi("\x1b[1;97m");
 const DIM: Ansi = Ansi("\x1b[2m");
 const RED: Ansi = Ansi("\x1b[38;2;224;108;117m");
 const ORANGE: Ansi = Ansi("\x1b[38;2;254;128;25m");
+const AMBER: Ansi = Ansi("\x1b[38;2;209;154;102m");
 const AQUA: Ansi = Ansi("\x1b[38;2;86;182;194m");
 const BLUE: Ansi = Ansi("\x1b[38;2;74;142;194m");
 const GREEN: Ansi = Ansi("\x1b[38;2;152;195;121m");
@@ -130,6 +131,9 @@ enum Commands {
         /// Output as JSON
         #[arg(long)]
         json: bool,
+        /// Render the execution log as a bullet list instead of a table
+        #[arg(long)]
+        list: bool,
     },
     /// Claim / start task(s) -> in-progress (alias: `c`)
     #[command(visible_alias = "c")]
@@ -492,16 +496,6 @@ unsafe extern "C" {
 }
 
 fn terminal_width() -> usize {
-    if let Ok(cols) = std::env::var("COLUMNS")
-        && let Ok(n) = cols.trim().parse::<usize>()
-        && n >= 30
-    {
-        return n;
-    }
-
-    #[cfg(target_os = "windows")]
-    return 100;
-
     #[cfg(not(target_os = "windows"))]
     {
         #[cfg(target_os = "macos")]
@@ -522,8 +516,16 @@ fn terminal_width() -> usize {
                 return ws.ws_col as usize;
             }
         }
-        100
     }
+
+    if let Ok(cols) = std::env::var("COLUMNS")
+        && let Ok(n) = cols.trim().parse::<usize>()
+        && n >= 30
+    {
+        return n;
+    }
+
+    100
 }
 
 fn default_actor(actor: Option<String>, store: &TaskStore) -> String {
@@ -1654,7 +1656,7 @@ pub fn run() -> Result<()> {
 
             print_dashboard_table(&store, &filtered);
         }
-        Commands::Show { id, json } => {
+        Commands::Show { id, json, list } => {
             let mut card = store.find_task(&id)?;
             TaskStore::sync_card_sessions(&mut card);
             if json {
@@ -1722,7 +1724,7 @@ pub fn run() -> Result<()> {
                 );
             }
             println!("{DIM}File:       {}{RESET}\n", card.path);
-            println!("{}", crate::store::sanitize_multiline_text(&card.body));
+            println!("{}", render_markdown_for_terminal(&card.body, !list));
         }
         Commands::Claim {
             ids,
@@ -3273,6 +3275,574 @@ fn done_message(status: &TaskStatus, id: &str, title: &str) -> String {
     }
 }
 
+fn render_markdown_for_terminal(body: &str, log_table: bool) -> String {
+    render_markdown(body, crate::ansi::is_enabled(), terminal_width(), log_table)
+}
+
+fn is_wide_dingbat_emoji(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x2614..=0x2615
+            | 0x2648..=0x2653
+            | 0x267F
+            | 0x2693
+            | 0x26A1
+            | 0x26AA..=0x26AB
+            | 0x26BD..=0x26BE
+            | 0x26C4..=0x26C5
+            | 0x26CE
+            | 0x26D4
+            | 0x26EA
+            | 0x26F2..=0x26F3
+            | 0x26F5
+            | 0x26FA
+            | 0x26FD
+            | 0x2705
+            | 0x270A..=0x270B
+            | 0x2728
+            | 0x274C
+            | 0x274E
+            | 0x2753..=0x2755
+            | 0x2757
+            | 0x2795..=0x2797
+            | 0x27B0
+            | 0x27BF
+    )
+}
+
+fn visible_ansi_width(s: &str) -> usize {
+    let mut plain = String::with_capacity(s.len());
+    let mut extra = 0usize;
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            for next in chars.by_ref() {
+                if next == 'm' {
+                    break;
+                }
+            }
+        } else {
+            if is_wide_dingbat_emoji(ch as u32) {
+                extra += 1;
+            }
+            plain.push(ch);
+        }
+    }
+    crate::analytics::display_width(&plain) + extra
+}
+
+fn update_active_sgr(active: &mut String, word: &str) {
+    let mut rest = word;
+    while let Some(start) = rest.find('\x1b') {
+        let after = &rest[start..];
+        let Some(end) = after.find('m') else {
+            break;
+        };
+        let seq = &after[..=end];
+        if seq == "\x1b[0m" {
+            active.clear();
+        } else {
+            active.push_str(seq);
+        }
+        rest = &after[end + 1..];
+    }
+}
+
+fn wrap_ansi_line(
+    first_prefix: &str,
+    cont_prefix: &str,
+    styled_text: &str,
+    max_width: usize,
+) -> Vec<String> {
+    if max_width == 0 || styled_text.is_empty() {
+        return vec![format!("{first_prefix}{styled_text}")];
+    }
+
+    let limit = if max_width > 20 {
+        max_width.saturating_sub(1)
+    } else {
+        max_width
+    };
+    let cont_vis = visible_ansi_width(cont_prefix);
+    let mut lines = Vec::new();
+    let mut current = String::from(first_prefix);
+    let mut current_vis = visible_ansi_width(first_prefix);
+    let mut has_word = false;
+    let mut active_sgr = String::new();
+    let reset = RESET.0;
+
+    for word in styled_text.split(' ') {
+        if word.is_empty() {
+            continue;
+        }
+        let word_vis = visible_ansi_width(word);
+        if has_word && current_vis + 1 + word_vis > limit {
+            if !active_sgr.is_empty() {
+                current.push_str(reset);
+            }
+            lines.push(current);
+            current = String::from(cont_prefix);
+            current.push_str(&active_sgr);
+            current.push_str(word);
+            current_vis = cont_vis + word_vis;
+        } else {
+            if has_word {
+                current.push(' ');
+                current_vis += 1;
+            }
+            current.push_str(word);
+            current_vis += word_vis;
+            has_word = true;
+        }
+        update_active_sgr(&mut active_sgr, word);
+    }
+
+    if !active_sgr.is_empty() {
+        current.push_str(reset);
+    }
+    lines.push(current);
+    lines
+}
+
+fn parse_execution_log_entry(rest: &str) -> (Option<&str>, &str) {
+    if let Some(after_open) = rest.strip_prefix('`')
+        && let Some(end) = after_open.find("`:")
+    {
+        let ts = &after_open[..end];
+        let b = ts.as_bytes();
+        let is_ts = ts.is_ascii()
+            && b.len() >= 16
+            && b[0..4].iter().all(u8::is_ascii_digit)
+            && b[4] == b'-'
+            && b[5..7].iter().all(u8::is_ascii_digit)
+            && b[7] == b'-'
+            && b[8..10].iter().all(u8::is_ascii_digit)
+            && b[10] == b' '
+            && b[11..13].iter().all(u8::is_ascii_digit)
+            && b[13] == b':'
+            && b[14..16].iter().all(u8::is_ascii_digit);
+        if is_ts {
+            return (Some(ts), after_open[end + 2..].trim_start());
+        }
+    }
+    (None, rest)
+}
+
+fn extract_log_actor(event: &str) -> Option<&str> {
+    for needle in [" by `", "assigned to `"] {
+        if let Some(pos) = event.find(needle) {
+            let after = &event[pos + needle.len()..];
+            if let Some(end) = after.find('`') {
+                let actor = &after[..end];
+                if !actor.is_empty() && actor.len() <= 24 && !actor.chars().any(char::is_whitespace)
+                {
+                    return Some(actor);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn render_execution_log_table(entries: &[&str], max_width: usize) -> Option<Vec<String>> {
+    let dim = DIM.0;
+    let blue = BLUE.0;
+    let bold_white = BOLD_WHITE.0;
+    let reset = RESET.0;
+
+    let parsed: Vec<(Option<&str>, Option<&str>, &str)> = entries
+        .iter()
+        .map(|entry| {
+            let (ts_opt, event_md) = parse_execution_log_entry(entry);
+            let actor_opt = extract_log_actor(event_md);
+            (ts_opt, actor_opt, event_md)
+        })
+        .collect();
+
+    let time_w = if max_width >= 95 { 16 } else { 11 };
+    let actor_w = parsed
+        .iter()
+        .filter_map(|(_, actor, _)| actor.map(crate::analytics::display_width))
+        .max()
+        .unwrap_or(5)
+        .clamp(5, 12);
+    let event_w = max_width.saturating_sub(time_w + actor_w + 11);
+    if event_w < 20 {
+        return None;
+    }
+
+    let time_bar = "─".repeat(time_w + 2);
+    let actor_bar = "─".repeat(actor_w + 2);
+    let event_bar = "─".repeat(event_w + 2);
+    let time_dash = "┄".repeat(time_w + 2);
+    let actor_dash = "┄".repeat(actor_w + 2);
+    let event_dash = "┄".repeat(event_w + 2);
+
+    let mut out = Vec::with_capacity(parsed.len() * 2 + 4);
+    out.push(format!("{dim}╭{time_bar}┬{actor_bar}┬{event_bar}╮{reset}"));
+    out.push(format!(
+        "{dim}│{reset} {bold_white}{:<time_w$}{reset} {dim}│{reset} {bold_white}{:<actor_w$}{reset} {dim}│{reset} {bold_white}{:<event_w$}{reset} {dim}│{reset}",
+        "TIME", "ACTOR", "EVENT"
+    ));
+    out.push(format!("{dim}├{time_bar}┼{actor_bar}┼{event_bar}┤{reset}"));
+
+    let blank_time = " ".repeat(time_w);
+    let blank_actor = " ".repeat(actor_w);
+
+    for (row_idx, (ts_opt, actor_opt, event_md)) in parsed.into_iter().enumerate() {
+        if row_idx > 0 {
+            out.push(format!(
+                "{dim}├{time_dash}┼{actor_dash}┼{event_dash}┤{reset}"
+            ));
+        }
+        let time_str = match ts_opt {
+            Some(ts) if time_w == 11 => ts.get(5..16).unwrap_or(ts),
+            Some(ts) => ts,
+            None => "-",
+        };
+        let (actor_color, actor_str) = match actor_opt {
+            Some(actor) => (blue, crate::analytics::truncate_vis(actor, actor_w)),
+            None => (dim, "-".to_string()),
+        };
+        let actor_pad =
+            " ".repeat(actor_w.saturating_sub(crate::analytics::display_width(&actor_str)));
+        let styled_event = render_inline_markdown(event_md);
+        let wrapped = wrap_ansi_line("", "", &styled_event, event_w);
+        for (idx, line) in wrapped.into_iter().enumerate() {
+            let time_cell = if idx == 0 {
+                format!("{dim}{time_str:<time_w$}{reset}")
+            } else {
+                blank_time.clone()
+            };
+            let actor_cell = if idx == 0 {
+                format!("{actor_color}{actor_str}{reset}{actor_pad}")
+            } else {
+                blank_actor.clone()
+            };
+            let pad = " ".repeat(event_w.saturating_sub(visible_ansi_width(&line)));
+            out.push(format!(
+                "{dim}│{reset} {time_cell} {dim}│{reset} {actor_cell} {dim}│{reset} {line}{pad} {dim}│{reset}"
+            ));
+        }
+    }
+
+    out.push(format!("{dim}╰{time_bar}┴{actor_bar}┴{event_bar}╯{reset}"));
+    Some(out)
+}
+
+fn flush_exec_log(entries: &mut Vec<&str>, out: &mut Vec<String>, max_width: usize) {
+    if entries.is_empty() {
+        return;
+    }
+    if let Some(table) = render_execution_log_table(entries, max_width) {
+        out.extend(table);
+    } else {
+        let dim = DIM.0;
+        let reset = RESET.0;
+        let prefix = format!("  {dim}•{reset} ");
+        for rest in entries.iter() {
+            out.extend(wrap_ansi_line(
+                &prefix,
+                "    ",
+                &render_inline_markdown(rest),
+                max_width,
+            ));
+        }
+    }
+    entries.clear();
+}
+
+fn render_heading_inline(text: &str, base_style: &str) -> String {
+    let reset = RESET.0;
+    let inline = render_inline_markdown(text);
+    let restored = inline.replace(reset, &format!("{reset}{base_style}"));
+    format!("{base_style}{restored}{reset}")
+}
+
+fn render_markdown(body: &str, styled: bool, max_width: usize, log_table: bool) -> String {
+    let clean = crate::store::sanitize_multiline_text(body);
+    if !styled {
+        return clean;
+    }
+    let clean = clean.replace('\t', "    ");
+
+    let bold = BOLD.0;
+    let bold_white = BOLD_WHITE.0;
+    let dim = DIM.0;
+    let aqua = AQUA.0;
+    let green = GREEN.0;
+    let reset = RESET.0;
+
+    let mut out = Vec::new();
+    let mut in_code = false;
+    let mut in_code_shell = false;
+    let mut in_exec_log = false;
+    let mut exec_log_entries: Vec<&str> = Vec::new();
+
+    for line in clean.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            if in_exec_log {
+                flush_exec_log(&mut exec_log_entries, &mut out, max_width);
+                in_exec_log = false;
+            }
+            if !in_code {
+                let lang = trimmed
+                    .trim_start_matches('`')
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                in_code_shell = matches!(
+                    lang.as_str(),
+                    "" | "sh" | "bash" | "zsh" | "shell" | "console"
+                );
+                in_code = true;
+            } else {
+                in_code = false;
+                in_code_shell = false;
+            }
+            continue;
+        }
+        if in_code {
+            if in_code_shell {
+                out.push(format!("  {aqua}│{reset} {}", render_command_tokens(line)));
+            } else {
+                out.push(format!("  {aqua}│{reset} {aqua}{line}{reset}"));
+            }
+            continue;
+        }
+        if in_exec_log {
+            if let Some(rest) = trimmed
+                .strip_prefix("- ")
+                .or_else(|| trimmed.strip_prefix("* "))
+            {
+                exec_log_entries.push(rest);
+                continue;
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            flush_exec_log(&mut exec_log_entries, &mut out, max_width);
+            in_exec_log = false;
+        }
+        if let Some(title) = line.strip_prefix("# ") {
+            let rendered = render_heading_inline(title, bold_white);
+            let width = visible_ansi_width(&rendered).min(max_width.min(72));
+            let rule = "─".repeat(width);
+            out.push(rendered);
+            out.push(format!("{dim}{rule}{reset}"));
+        } else if let Some(section) = line.strip_prefix("## ") {
+            out.push(render_heading_inline(section, bold_white));
+            if log_table && section.trim() == "Execution Log" {
+                in_exec_log = true;
+            }
+        } else if let Some(sub) = line.strip_prefix("### ") {
+            out.push(render_heading_inline(sub, bold));
+        } else if let Some(rest) = trimmed
+            .strip_prefix("- [x] ")
+            .or_else(|| trimmed.strip_prefix("- [X] "))
+        {
+            let prefix = format!("  {green}☑{reset} ");
+            out.extend(wrap_ansi_line(
+                &prefix,
+                "    ",
+                &render_inline_markdown(rest),
+                max_width,
+            ));
+        } else if let Some(rest) = trimmed.strip_prefix("- [ ] ") {
+            let prefix = format!("  {dim}☐{reset} ");
+            out.extend(wrap_ansi_line(
+                &prefix,
+                "    ",
+                &render_inline_markdown(rest),
+                max_width,
+            ));
+        } else if let Some(rest) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            let prefix = format!("  {dim}•{reset} ");
+            out.extend(wrap_ansi_line(
+                &prefix,
+                "    ",
+                &render_inline_markdown(rest),
+                max_width,
+            ));
+        } else if line.trim().is_empty() {
+            out.push(String::new());
+        } else {
+            out.extend(wrap_ansi_line(
+                "",
+                "",
+                &render_inline_markdown(line),
+                max_width,
+            ));
+        }
+    }
+
+    if in_exec_log {
+        flush_exec_log(&mut exec_log_entries, &mut out, max_width);
+    }
+
+    out.join("\n")
+}
+
+fn is_shell_command(code: &str) -> bool {
+    const BINARIES: &[&str] = &[
+        "tk ",
+        "tkmd ",
+        "cargo ",
+        "agy ",
+        "claude ",
+        "codex ",
+        "hermes ",
+        "opencode ",
+        "gemini ",
+        "pi ",
+        "git ",
+        "sh ",
+        "bash ",
+        "zsh ",
+        "uv ",
+        "ruff ",
+        "ty ",
+        "duckdb ",
+    ];
+    if BINARIES.iter().any(|prefix| code.starts_with(prefix)) || code.contains(" --") {
+        return true;
+    }
+    let bytes = code.as_bytes();
+    bytes
+        .windows(3)
+        .any(|w| w[0] == b' ' && w[1] == b'-' && w[2].is_ascii_alphabetic())
+}
+
+fn render_command_tokens(cmd: &str) -> String {
+    let bold = BOLD.0;
+    let aqua = AQUA.0;
+    let amber = AMBER.0;
+    let dim = DIM.0;
+    let reset = RESET.0;
+
+    let lead_len = cmd.len() - cmd.trim_start().len();
+    let mut out = String::with_capacity(cmd.len() + 32);
+    out.push_str(&cmd[..lead_len]);
+
+    let rest = &cmd[lead_len..];
+    let mut expect_binary = true;
+    let mut first = true;
+    for tok in rest.split(' ') {
+        if !first {
+            out.push(' ');
+        }
+        first = false;
+        if tok.is_empty() {
+            continue;
+        }
+        if matches!(tok, "&&" | "||" | ";" | "|") {
+            out.push_str(dim);
+            out.push_str(tok);
+            out.push_str(reset);
+            expect_binary = true;
+        } else if expect_binary {
+            out.push_str(bold);
+            out.push_str(aqua);
+            out.push_str(tok);
+            out.push_str(reset);
+            expect_binary = false;
+        } else if tok.starts_with('-') && tok.len() > 1 {
+            out.push_str(amber);
+            out.push_str(tok);
+            out.push_str(reset);
+        } else {
+            out.push_str(aqua);
+            out.push_str(tok);
+            out.push_str(reset);
+        }
+    }
+    out
+}
+
+fn inline_code_color(code: &str) -> &'static str {
+    let bytes = code.as_bytes();
+    let is_timestamp = bytes.len() >= 10
+        && bytes[0..4].iter().all(u8::is_ascii_digit)
+        && bytes[4] == b'-'
+        && bytes[7] == b'-';
+    if is_timestamp {
+        return DIM.0;
+    }
+    match code {
+        "pending-close" => PURPLE.0,
+        "in-progress" => ORANGE.0,
+        "done" => GREEN.0,
+        "blocked" => RED.0,
+        "ready" => AQUA.0,
+        _ if code.contains(' ') => DIM.0,
+        _ => BLUE.0,
+    }
+}
+
+fn render_inline_markdown(s: &str) -> String {
+    let bold = BOLD.0;
+    let bold_white = BOLD_WHITE.0;
+    let green = GREEN.0;
+    let red = RED.0;
+    let purple = PURPLE.0;
+    let reset = RESET.0;
+
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut rest = s;
+
+    while !rest.is_empty() {
+        if let Some(after_tick) = rest.strip_prefix('`')
+            && let Some(end) = after_tick.find('`')
+        {
+            let code = &after_tick[..end];
+            if is_shell_command(code) {
+                out.push_str(&render_command_tokens(code));
+            } else {
+                out.push_str(inline_code_color(code));
+                out.push_str(code);
+                out.push_str(reset);
+            }
+            rest = &after_tick[end + 1..];
+        } else if let Some(after_star) = rest.strip_prefix("**")
+            && let Some(end) = after_star.find("**")
+        {
+            let text = &after_star[..end];
+            if text.contains("PASS") {
+                out.push_str(bold);
+                out.push_str(green);
+            } else if text.contains("FAIL") {
+                out.push_str(bold);
+                out.push_str(red);
+            } else {
+                out.push_str(bold_white);
+            }
+            out.push_str(text);
+            out.push_str(reset);
+            rest = &after_star[end + 2..];
+        } else if let Some(after_open) = rest.strip_prefix("[[")
+            && let Some(end) = after_open.find("]]")
+        {
+            let inner = &after_open[..end];
+            let label = inner.split_once('|').map_or(inner, |(_, l)| l);
+            out.push_str(purple);
+            out.push_str(label);
+            out.push_str(reset);
+            rest = &after_open[end + 2..];
+        } else {
+            let ch = rest.chars().next().expect("non-empty");
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3612,11 +4182,23 @@ mod tests {
             .unwrap()
             .command
         {
-            Some(Commands::Show { id, json }) => {
+            Some(Commands::Show { id, json, list }) => {
                 assert_eq!(id, "1");
                 assert!(json);
+                assert!(!list);
             }
             other => panic!("Expected Show, got {:?}", other),
+        }
+        match Cli::try_parse_from(["tk", "show", "1", "--list"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Show { id, json, list }) => {
+                assert_eq!(id, "1");
+                assert!(!json);
+                assert!(list);
+            }
+            other => panic!("Expected Show --list, got {:?}", other),
         }
         match Cli::try_parse_from(["tk", "review", "--json"])
             .unwrap()
@@ -3693,5 +4275,156 @@ mod tests {
         assert!(task_id_matches("1", "tk-001"));
         assert!(task_id_matches("tk-7", "tk-007"));
         assert!(!task_id_matches("2", "tk-001"));
+    }
+
+    #[test]
+    fn test_render_markdown_styled_and_plain() {
+        let md = "# Title\n\n## DoD\n- [x] Done **PASS** with `cargo test --lib` (`running 153 tests`) by `agy` at `2026-12-31 19:43`\n- [ ] Pending `pending-close` [[specs/a|Spec A]]\n\n```bash\ncargo test --quiet\n```";
+        let plain = render_markdown(md, false, 80, true);
+        assert_eq!(plain, md);
+        assert!(!plain.contains('\x1b'));
+
+        let styled = render_markdown(md, true, 120, true);
+        assert!(!styled.contains("```"));
+        assert!(!styled.contains("**"));
+        assert!(!styled.contains("[["));
+        assert!(styled.contains("☑"));
+        assert!(styled.contains("☐"));
+        assert!(styled.contains("│"));
+        assert!(styled.contains("Spec A"));
+        assert!(styled.contains(&format!("{}2026-12-31 19:43", DIM.0)));
+        assert!(styled.contains(&format!("{}running 153 tests", DIM.0)));
+        assert!(styled.contains(&format!("{}pending-close", PURPLE.0)));
+        assert!(styled.contains(&format!("{}agy", BLUE.0)));
+        assert!(styled.contains(&format!("{}{}cargo", BOLD.0, AQUA.0)));
+        assert!(styled.contains(&format!("{}test", AQUA.0)));
+        assert!(styled.contains(&format!("{}--lib", AMBER.0)));
+        assert!(styled.contains(&format!("{}--quiet", AMBER.0)));
+        assert!(styled.contains(&format!("{}{}PASS", BOLD.0, GREEN.0)));
+    }
+
+    #[test]
+    fn test_render_markdown_word_wraps_with_hanging_indent() {
+        let md = "- Submitted review with `agy --conversation 2cc30356-4dc8-4c7b` and Displayed sanitized task titles";
+        let rendered = render_markdown(md, true, 40, true);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert!(lines.len() >= 3, "expected wrapped lines, got: {lines:?}");
+        assert!(
+            lines[1].starts_with("    "),
+            "missing hanging indent: {:?}",
+            lines[1]
+        );
+        assert!(
+            lines[2].starts_with("    "),
+            "missing hanging indent: {:?}",
+            lines[2]
+        );
+        assert!(
+            rendered.contains("conversation") && rendered.contains("Displayed"),
+            "words should not be split mid-word: {rendered:?}"
+        );
+        let cont_with_sid = lines
+            .iter()
+            .find(|l| l.contains("--conversation"))
+            .expect("line with --conversation");
+        assert!(
+            cont_with_sid.contains(AQUA.0),
+            "continuation line inside inline code should preserve AQUA styling: {cont_with_sid:?}"
+        );
+    }
+
+    #[test]
+    fn test_render_markdown_execution_log_table() {
+        let md = "\
+## Execution Log
+- Created and assigned to `ken`.
+- `2026-12-28 20:19`: Eval `cargo test --lib` run by `agy` -> **PASS** (`running 153 tests`).
+- `2026-12-31 19:43`: Submitted for `pending-close` review by `agy` with a longer description to force wrapping.";
+
+        let plain = render_markdown(md, false, 75, true);
+        assert_eq!(plain, md);
+        assert!(!plain.contains('╭'));
+
+        let narrow = render_markdown(md, true, 75, true);
+        assert!(narrow.contains('╭'));
+        assert!(narrow.contains("TIME"));
+        assert!(narrow.contains("ACTOR"));
+        assert!(narrow.contains("EVENT"));
+        assert!(narrow.contains('┄'));
+        assert!(narrow.contains('╰'));
+        assert!(narrow.contains(&format!("{}12-28 20:19", DIM.0)));
+        assert!(narrow.contains(&format!("{}12-31 19:43", DIM.0)));
+        assert!(narrow.contains(&format!("{}-          ", DIM.0)));
+        assert!(narrow.contains(&format!("{}ken", BLUE.0)));
+        assert!(narrow.contains(&format!("{}agy", BLUE.0)));
+        assert!(narrow.contains(&format!("{}{}cargo", BOLD.0, AQUA.0)));
+        assert!(narrow.contains(&format!("{}--lib", AMBER.0)));
+        assert!(narrow.contains(&format!("{}{}PASS", BOLD.0, GREEN.0)));
+        assert!(narrow.contains(&format!("{}pending-close", PURPLE.0)));
+        assert!(
+            narrow.contains(&format!("{} │             │       │ ", DIM.0))
+                || narrow.contains(&format!(
+                    "{}│{}             {}│{}       {}│{}",
+                    DIM.0, RESET.0, DIM.0, RESET.0, DIM.0, RESET.0
+                )),
+            "wrapped continuation row should leave TIME and ACTOR blank:\n{narrow}"
+        );
+
+        let wide = render_markdown(md, true, 100, true);
+        assert!(wide.contains(&format!("{}2026-12-28 20:19", DIM.0)));
+        assert!(wide.contains(&format!("{}2026-12-31 19:43", DIM.0)));
+
+        let list = render_markdown(md, true, 75, false);
+        assert!(list.contains('•'));
+        assert!(!list.contains('╭'));
+        assert!(list.contains(&format!("{}2026-12-28 20:19", DIM.0)));
+        assert!(list.contains(&format!("{}{}cargo", BOLD.0, AQUA.0)));
+        assert!(list.contains(&format!("{}--lib", AMBER.0)));
+        assert!(list.contains(&format!("{}agy", BLUE.0)));
+        assert!(list.contains(&format!("{}pending-close", PURPLE.0)));
+    }
+
+    #[test]
+    fn test_render_markdown_edge_cases() {
+        assert_eq!(visible_ansi_width("☑"), 1);
+        assert_eq!(visible_ansi_width("☐"), 1);
+        assert_eq!(visible_ansi_width("✅"), 2);
+        assert_eq!(visible_ansi_width("❌"), 2);
+
+        let md = "\
+# Title with `code` and [[specs/a|Spec A]]
+
+```json
+{\"flag\": \"--not-a-flag\"}
+```
+
+## Execution Log
+- `2026-é-28 20:19`: Malformed timestamp stays safe.
+- `2026-12-31 19:43`: Tab\taligned row.";
+
+        let rendered = render_markdown(md, true, 75, true);
+        assert!(rendered.contains("Spec A"));
+        assert!(!rendered.contains("[["));
+        assert!(!rendered.contains("`code`"));
+        assert!(rendered.contains(&format!("{}│{} {}{{\"flag\"", AQUA.0, RESET.0, AQUA.0)));
+        assert!(!rendered.contains(&format!("{}--not-a-flag", AMBER.0)));
+        assert!(!rendered.contains('\t'));
+        assert!(rendered.contains(&format!("{}-          ", DIM.0)));
+
+        let table_widths: Vec<usize> = rendered
+            .lines()
+            .filter(|l| {
+                l.starts_with(&format!("{}╭", DIM.0))
+                    || l.starts_with(&format!("{}│", DIM.0))
+                    || l.starts_with(&format!("{}╰", DIM.0))
+            })
+            .map(visible_ansi_width)
+            .collect();
+        assert!(!table_widths.is_empty());
+        let first_w = table_widths[0];
+        assert!(
+            table_widths.iter().all(|&w| w == first_w),
+            "table borders misaligned: {table_widths:?}"
+        );
     }
 }
