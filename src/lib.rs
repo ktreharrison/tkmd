@@ -3279,6 +3279,37 @@ fn render_markdown_for_terminal(body: &str, log_table: bool) -> String {
     render_markdown(body, crate::ansi::is_enabled(), terminal_width(), log_table)
 }
 
+fn is_wide_dingbat_emoji(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x2614..=0x2615
+            | 0x2648..=0x2653
+            | 0x267F
+            | 0x2693
+            | 0x26A1
+            | 0x26AA..=0x26AB
+            | 0x26BD..=0x26BE
+            | 0x26C4..=0x26C5
+            | 0x26CE
+            | 0x26D4
+            | 0x26EA
+            | 0x26F2..=0x26F3
+            | 0x26F5
+            | 0x26FA
+            | 0x26FD
+            | 0x2705
+            | 0x270A..=0x270B
+            | 0x2728
+            | 0x274C
+            | 0x274E
+            | 0x2753..=0x2755
+            | 0x2757
+            | 0x2795..=0x2797
+            | 0x27B0
+            | 0x27BF
+    )
+}
+
 fn visible_ansi_width(s: &str) -> usize {
     let mut plain = String::with_capacity(s.len());
     let mut extra = 0usize;
@@ -3291,7 +3322,7 @@ fn visible_ansi_width(s: &str) -> usize {
                 }
             }
         } else {
-            if (0x2600..=0x27BF).contains(&(ch as u32)) {
+            if is_wide_dingbat_emoji(ch as u32) {
                 extra += 1;
             }
             plain.push(ch);
@@ -3379,12 +3410,17 @@ fn parse_execution_log_entry(rest: &str) -> (Option<&str>, &str) {
     {
         let ts = &after_open[..end];
         let b = ts.as_bytes();
-        let is_ts = b.len() >= 16
+        let is_ts = ts.is_ascii()
+            && b.len() >= 16
             && b[0..4].iter().all(u8::is_ascii_digit)
             && b[4] == b'-'
+            && b[5..7].iter().all(u8::is_ascii_digit)
             && b[7] == b'-'
+            && b[8..10].iter().all(u8::is_ascii_digit)
             && b[10] == b' '
-            && b[13] == b':';
+            && b[11..13].iter().all(u8::is_ascii_digit)
+            && b[13] == b':'
+            && b[14..16].iter().all(u8::is_ascii_digit);
         if is_ts {
             return (Some(ts), after_open[end + 2..].trim_start());
         }
@@ -3460,7 +3496,7 @@ fn render_execution_log_table(entries: &[&str], max_width: usize) -> Option<Vec<
             ));
         }
         let time_str = match ts_opt {
-            Some(ts) if time_w == 11 && ts.len() >= 16 => &ts[5..16],
+            Some(ts) if time_w == 11 => ts.get(5..16).unwrap_or(ts),
             Some(ts) => ts,
             None => "-",
         };
@@ -3516,11 +3552,19 @@ fn flush_exec_log(entries: &mut Vec<&str>, out: &mut Vec<String>, max_width: usi
     entries.clear();
 }
 
+fn render_heading_inline(text: &str, base_style: &str) -> String {
+    let reset = RESET.0;
+    let inline = render_inline_markdown(text);
+    let restored = inline.replace(reset, &format!("{reset}{base_style}"));
+    format!("{base_style}{restored}{reset}")
+}
+
 fn render_markdown(body: &str, styled: bool, max_width: usize, log_table: bool) -> String {
     let clean = crate::store::sanitize_multiline_text(body);
     if !styled {
         return clean;
     }
+    let clean = clean.replace('\t', "    ");
 
     let bold = BOLD.0;
     let bold_white = BOLD_WHITE.0;
@@ -3531,6 +3575,7 @@ fn render_markdown(body: &str, styled: bool, max_width: usize, log_table: bool) 
 
     let mut out = Vec::new();
     let mut in_code = false;
+    let mut in_code_shell = false;
     let mut in_exec_log = false;
     let mut exec_log_entries: Vec<&str> = Vec::new();
 
@@ -3541,11 +3586,30 @@ fn render_markdown(body: &str, styled: bool, max_width: usize, log_table: bool) 
                 flush_exec_log(&mut exec_log_entries, &mut out, max_width);
                 in_exec_log = false;
             }
-            in_code = !in_code;
+            if !in_code {
+                let lang = trimmed
+                    .trim_start_matches('`')
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                in_code_shell = matches!(
+                    lang.as_str(),
+                    "" | "sh" | "bash" | "zsh" | "shell" | "console"
+                );
+                in_code = true;
+            } else {
+                in_code = false;
+                in_code_shell = false;
+            }
             continue;
         }
         if in_code {
-            out.push(format!("  {aqua}│{reset} {}", render_command_tokens(line)));
+            if in_code_shell {
+                out.push(format!("  {aqua}│{reset} {}", render_command_tokens(line)));
+            } else {
+                out.push(format!("  {aqua}│{reset} {aqua}{line}{reset}"));
+            }
             continue;
         }
         if in_exec_log {
@@ -3563,17 +3627,18 @@ fn render_markdown(body: &str, styled: bool, max_width: usize, log_table: bool) 
             in_exec_log = false;
         }
         if let Some(title) = line.strip_prefix("# ") {
-            let width = crate::analytics::display_width(title).min(max_width.min(72));
+            let rendered = render_heading_inline(title, bold_white);
+            let width = visible_ansi_width(&rendered).min(max_width.min(72));
             let rule = "─".repeat(width);
-            out.push(format!("{bold_white}{title}{reset}"));
+            out.push(rendered);
             out.push(format!("{dim}{rule}{reset}"));
         } else if let Some(section) = line.strip_prefix("## ") {
-            out.push(format!("{bold_white}{section}{reset}"));
+            out.push(render_heading_inline(section, bold_white));
             if log_table && section.trim() == "Execution Log" {
                 in_exec_log = true;
             }
         } else if let Some(sub) = line.strip_prefix("### ") {
-            out.push(format!("{bold}{sub}{reset}"));
+            out.push(render_heading_inline(sub, bold));
         } else if let Some(rest) = trimmed
             .strip_prefix("- [x] ")
             .or_else(|| trimmed.strip_prefix("- [X] "))
@@ -4317,5 +4382,49 @@ mod tests {
         assert!(list.contains(&format!("{}--lib", AMBER.0)));
         assert!(list.contains(&format!("{}agy", BLUE.0)));
         assert!(list.contains(&format!("{}pending-close", PURPLE.0)));
+    }
+
+    #[test]
+    fn test_render_markdown_edge_cases() {
+        assert_eq!(visible_ansi_width("☑"), 1);
+        assert_eq!(visible_ansi_width("☐"), 1);
+        assert_eq!(visible_ansi_width("✅"), 2);
+        assert_eq!(visible_ansi_width("❌"), 2);
+
+        let md = "\
+# Title with `code` and [[specs/a|Spec A]]
+
+```json
+{\"flag\": \"--not-a-flag\"}
+```
+
+## Execution Log
+- `2026-é-28 20:19`: Malformed timestamp stays safe.
+- `2026-12-31 19:43`: Tab\taligned row.";
+
+        let rendered = render_markdown(md, true, 75, true);
+        assert!(rendered.contains("Spec A"));
+        assert!(!rendered.contains("[["));
+        assert!(!rendered.contains("`code`"));
+        assert!(rendered.contains(&format!("{}│{} {}{{\"flag\"", AQUA.0, RESET.0, AQUA.0)));
+        assert!(!rendered.contains(&format!("{}--not-a-flag", AMBER.0)));
+        assert!(!rendered.contains('\t'));
+        assert!(rendered.contains(&format!("{}-          ", DIM.0)));
+
+        let table_widths: Vec<usize> = rendered
+            .lines()
+            .filter(|l| {
+                l.starts_with(&format!("{}╭", DIM.0))
+                    || l.starts_with(&format!("{}│", DIM.0))
+                    || l.starts_with(&format!("{}╰", DIM.0))
+            })
+            .map(visible_ansi_width)
+            .collect();
+        assert!(!table_widths.is_empty());
+        let first_w = table_widths[0];
+        assert!(
+            table_widths.iter().all(|&w| w == first_w),
+            "table borders misaligned: {table_widths:?}"
+        );
     }
 }

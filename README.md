@@ -114,7 +114,7 @@ tk u 1                                              # Reopen attached agent sess
 | :--- | :--- | :--- |
 | `tk` | `tk` | Responsive terminal dashboard + `pending-close` banner |
 | `tk ls [--json [--compact]]` | `tk l` | List tasks; `--compact` emits metadata-only JSON summaries |
-| `tk show <id> [--json]` | `tk s <id>` | Full card details, DoD checklist, session command, and log |
+| `tk show <id> [--list] [--json]` | `tk s <id>` | Full card details, DoD checklist, session command, and log table (`--list` for bullets) |
 | `tk watch` | `tk w` | Live auto-resizing dashboard |
 | `tk add p1 Title +proj @owner due:tomorrow` | `tk a ...` | Create a task using `todo.txt` shorthand (`p0`/`p1`/`p2`, `dur:45m`, `needs:1,2`) |
 | `tk claim <id> -o <owner> -s <sid>` | `tk c <id>` | Claim task (`in-progress`) and attach agent session ID |
