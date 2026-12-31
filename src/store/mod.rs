@@ -2041,6 +2041,14 @@ views:
     }
 
     pub fn archive_many(&self, ids: &[String]) -> Result<Vec<String>> {
+        Ok(self
+            .archive_many_with_titles(ids)?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect())
+    }
+
+    pub fn archive_many_with_titles(&self, ids: &[String]) -> Result<Vec<(String, String)>> {
         let archive_dir = self.tasks_path.join("archive");
         fs::create_dir_all(&archive_dir)?;
 
@@ -2084,7 +2092,7 @@ views:
                 None,
                 &card.meta.title,
             );
-            archived.push(card.meta.id);
+            archived.push((card.meta.id, card.meta.title));
         }
 
         self.sweep_orphan_locks();
@@ -2098,6 +2106,14 @@ views:
     }
 
     pub fn prune_many(&self, ids: &[String]) -> Result<Vec<String>> {
+        Ok(self
+            .prune_many_with_titles(ids)?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect())
+    }
+
+    pub fn prune_many_with_titles(&self, ids: &[String]) -> Result<Vec<(String, String)>> {
         let wanted: Vec<String> = ids
             .iter()
             .flat_map(|s| s.split(','))
@@ -2135,7 +2151,7 @@ views:
                 None,
                 &card.meta.title,
             );
-            pruned.push(card.meta.id);
+            pruned.push((card.meta.id, card.meta.title));
         }
 
         self.sweep_orphan_locks();
