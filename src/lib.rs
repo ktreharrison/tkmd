@@ -2889,13 +2889,7 @@ pub fn run() -> Result<()> {
             }
         }
         Commands::Archive { ids } => {
-            let titles: std::collections::HashMap<String, String> = store
-                .list_all()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|c| (c.meta.id, crate::store::sanitize_text(&c.meta.title)))
-                .collect();
-            let archived = store.archive_many(&ids)?;
+            let archived = store.archive_many_with_titles(&ids)?;
             if archived.is_empty() {
                 println!("{DIM}No completed tasks found to archive.{RESET}");
             } else {
@@ -2903,12 +2897,12 @@ pub fn run() -> Result<()> {
                     "{GREEN}📦 Archived {} completed task(s) into tasks/archive/:{RESET}",
                     archived.len()
                 );
-                for tid in &archived {
-                    if let Some(title) = titles.get(tid) {
-                        println!("  • {BOLD}{}{RESET} ({})", tid, title);
-                    } else {
-                        println!("  • {BOLD}{}{RESET}", tid);
-                    }
+                for (tid, title) in &archived {
+                    println!(
+                        "  • {BOLD}{}{RESET} ({})",
+                        tid,
+                        crate::store::sanitize_text(title)
+                    );
                 }
                 println!(
                     "  {DIM}(Full lifecycle metrics preserved in .events.jsonl for `tk st` & DuckDB){RESET}"
@@ -2929,13 +2923,7 @@ pub fn run() -> Result<()> {
                     return Ok(());
                 }
             }
-            let titles: std::collections::HashMap<String, String> = store
-                .list_all()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|c| (c.meta.id, crate::store::sanitize_text(&c.meta.title)))
-                .collect();
-            let pruned = store.prune_many(&ids)?;
+            let pruned = store.prune_many_with_titles(&ids)?;
             if pruned.is_empty() {
                 println!("{DIM}No completed or archived tasks found to prune.{RESET}");
             } else {
@@ -2943,12 +2931,12 @@ pub fn run() -> Result<()> {
                     "{ORANGE}🗑️ Pruned {} task markdown card(s) from disk:{RESET}",
                     pruned.len()
                 );
-                for tid in &pruned {
-                    if let Some(title) = titles.get(tid) {
-                        println!("  • {DIM}{}{RESET} ({})", tid, title);
-                    } else {
-                        println!("  • {DIM}{}{RESET}", tid);
-                    }
+                for (tid, title) in &pruned {
+                    println!(
+                        "  • {DIM}{}{RESET} ({})",
+                        tid,
+                        crate::store::sanitize_text(title)
+                    );
                 }
                 println!(
                     "  {GREEN}✅ Database .events.jsonl is 100% intact — all historical telemetry remains accessible!{RESET}"
