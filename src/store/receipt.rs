@@ -303,7 +303,10 @@ impl TaskStore {
                 open.join(", ")
             );
         }
-        let submitter = actor.trim().trim_start_matches('@').to_lowercase();
+        let submitter = sanitize_text(actor.trim().trim_start_matches('@')).to_lowercase();
+        if submitter.is_empty() {
+            bail!("Submitter actor cannot be empty");
+        }
         if card.meta.status == TaskStatus::InProgress
             && !card.meta.owner.eq_ignore_ascii_case(&submitter)
         {
@@ -657,10 +660,21 @@ impl TaskStore {
         Ok(receipt)
     }
 
+    #[cfg(test)]
     pub fn approve_task(&self, query: &str, actor: &str, note: Option<&str>) -> Result<TaskCard> {
+        self.approve_task_checked(query, actor, note, None)
+    }
+
+    pub fn approve_task_checked(
+        &self,
+        query: &str,
+        actor: &str,
+        note: Option<&str>,
+        expected_submitted_at: Option<&str>,
+    ) -> Result<TaskCard> {
         let found = self.find_task(query)?;
         if let Some(peer) = self.owning_peer(&found) {
-            return peer.approve_task(&found.meta.id, actor, note);
+            return peer.approve_task_checked(&found.meta.id, actor, note, expected_submitted_at);
         }
         let lock = Self::lock_card(Path::new(&found.path))?;
         let mut card = Self::read_card(Path::new(&found.path))?;
@@ -672,7 +686,14 @@ impl TaskStore {
                 card.meta.status.as_str()
             );
         }
-        self.approve_pending_close_as_reviewer(lock, &mut card, actor, note, None)
+        self.approve_pending_close_as_reviewer(
+            lock,
+            &mut card,
+            actor,
+            note,
+            None,
+            expected_submitted_at,
+        )
     }
 
     fn approve_pending_close_as_reviewer(
@@ -682,6 +703,7 @@ impl TaskStore {
         actor: &str,
         note: Option<&str>,
         expected: Option<&ReviewReceipt>,
+        expected_submitted_at: Option<&str>,
     ) -> Result<TaskCard> {
         let open = self.open_blockers(card)?;
         if !open.is_empty() {
@@ -708,6 +730,16 @@ impl TaskStore {
             );
         }
         let receipt = self.verify_pending_close_receipt(card, expected, false, true)?;
+        if let Some(exp) = expected_submitted_at
+            && receipt.submitted_at != exp
+        {
+            bail!(
+                "Cannot approve {}: task was re-submitted at {} (expected {}). Re-inspect before approving",
+                card.meta.id,
+                receipt.submitted_at,
+                exp
+            );
+        }
         let clean_owner = card
             .meta
             .owner
@@ -726,13 +758,22 @@ impl TaskStore {
                 clean_actor
             );
         }
-        if !clean_submitter.is_empty() && clean_actor == clean_submitter {
+        if clean_submitter.is_empty() {
+            bail!(
+                "Cannot approve {}: review receipt is missing a submitter identity. Re-submit with `tk review {}`",
+                card.meta.id,
+                card.meta.id
+            );
+        }
+        if clean_actor == clean_submitter {
             bail!(
                 "Cannot approve {}: reviewer `{}` cannot self-approve a task they submitted",
                 card.meta.id,
                 clean_actor
             );
         }
+        let original_raw = fs::read_to_string(&card.path)
+            .with_context(|| format!("Failed to read task file {:?}", card.path))?;
         let (passed, eval_out) = self.eval_card(card, &clean_actor)?;
         if !passed {
             self.write_card(card)?;
@@ -740,6 +781,14 @@ impl TaskStore {
                 "Cannot approve {} - Automated Eval FAILED: {}",
                 card.meta.id,
                 eval_out
+            );
+        }
+        if receipt.snapshot.is_some() && self.worktree_snapshot() != receipt.snapshot {
+            bail!(
+                "Cannot approve {}: the output changed while the eval ran (receipt {}). Re-submit with `tk review {}`",
+                card.meta.id,
+                receipt.snapshot.as_deref().unwrap_or("none"),
+                card.meta.id
             );
         }
 
@@ -766,7 +815,7 @@ impl TaskStore {
         );
 
         self.write_card(card)?;
-        let logged = self.log_event(
+        if let Err(err) = self.log_event(
             &card.meta.id,
             "approved",
             &clean_actor,
@@ -775,12 +824,18 @@ impl TaskStore {
             "done",
             Some(true),
             &card.meta.title,
-        );
+        ) {
+            if let Err(rb_err) =
+                crate::store::rewrite_file_atomically(Path::new(&card.path), &original_raw)
+            {
+                bail!("{err:#}; card rollback also failed: {rb_err:#}");
+            }
+            return Err(err);
+        }
         drop(lock);
 
         let unblocked = self.cascade_unblock(&card.meta.id, &today, &now_ts);
         self.note_completion(card, note);
-        logged?;
         unblocked?;
         Ok(card.clone())
     }
@@ -816,16 +871,21 @@ impl TaskStore {
                 );
             }
             let prev_owner = card.meta.owner.clone();
+            let prev_sid = card.meta.session_id.clone();
             card.meta.receipt = None;
             card.meta.eval_status = None;
             let now_ts = Local::now().format("%Y-%m-%d %H:%M").to_string();
             if unassign {
+                if !prev_owner.is_empty() {
+                    Self::record_session_on_card(card, &prev_owner, prev_sid.as_deref());
+                }
                 card.meta.status = TaskStatus::Ready;
                 card.meta.owner.clear();
+                card.meta.session_id = None;
                 let from_owner = if prev_owner.is_empty() {
                     "(unassigned)".to_string()
                 } else {
-                    format!("(unassigned from `{}`)", prev_owner)
+                    format!("(unassigned from `{}`)", sanitize_text(&prev_owner))
                 };
                 card.body = format!(
                     "{}\n- `{}`: Rejected by `{}` -> `ready` {}: {}.",
@@ -842,7 +902,7 @@ impl TaskStore {
                     card.body.trim_end(),
                     now_ts,
                     clean_actor,
-                    card.meta.owner,
+                    sanitize_text(&card.meta.owner),
                     clean_feedback
                 );
             }
@@ -898,8 +958,9 @@ impl TaskStore {
         if approval == Approval::Untrusted {
             if card.meta.status == TaskStatus::PendingClose {
                 if card.meta.approver == Approver::Reviewer {
-                    return self
-                        .approve_pending_close_as_reviewer(lock, &mut card, actor, note, expected);
+                    return self.approve_pending_close_as_reviewer(
+                        lock, &mut card, actor, note, expected, None,
+                    );
                 }
                 drop(lock);
                 bail!(
@@ -910,6 +971,17 @@ impl TaskStore {
             }
             drop(lock);
             return self.submit_for_review(query, actor, note, None);
+        }
+
+        if card.meta.status == TaskStatus::PendingClose
+            && card.meta.approver == Approver::Reviewer
+            && !actor
+                .trim()
+                .trim_start_matches('@')
+                .eq_ignore_ascii_case(&owner)
+        {
+            return self
+                .approve_pending_close_as_reviewer(lock, &mut card, actor, note, expected, None);
         }
 
         if !card.meta.owner.eq_ignore_ascii_case(&owner)

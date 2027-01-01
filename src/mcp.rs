@@ -231,7 +231,8 @@ fn handle_message(store: &TaskStore, payload: &str) -> Option<Value> {
                             "properties": {
                                 "id": { "type": "string", "description": "Task ID (e.g. tk-001)" },
                                 "actor": { "type": "string", "description": "Configured reviewer handle approving the task" },
-                                "note": { "type": "string", "description": "Optional approval note or [[wikilink]]" }
+                                "note": { "type": "string", "description": "Optional approval note or [[wikilink]]" },
+                                "expected_submitted_at": { "type": "string", "description": "Optional RFC3339 receipt submitted_at inspected by the reviewer" }
                             },
                             "required": ["id", "actor"]
                         }
@@ -514,7 +515,8 @@ fn handle_tool_call(store: &TaskStore, name: &str, args: &Value) -> Result<Strin
             let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let actor = args.get("actor").and_then(|v| v.as_str()).unwrap_or("");
             let note = args.get("note").and_then(|v| v.as_str());
-            let card = store.approve_task(id, actor, note)?;
+            let expected_submitted_at = args.get("expected_submitted_at").and_then(|v| v.as_str());
+            let card = store.approve_task_checked(id, actor, note, expected_submitted_at)?;
             Ok(serde_json::to_string_pretty(&card)?)
         }
         "task_reject" => {

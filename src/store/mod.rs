@@ -84,7 +84,7 @@ fn publish_new_file(path: &Path, contents: &str) -> std::io::Result<Published> {
     }
 }
 
-fn rewrite_file_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
+pub(crate) fn rewrite_file_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -741,7 +741,7 @@ views:
     }
 
     pub fn record_session_on_card(card: &mut TaskCard, actor: &str, sid: Option<&str>) {
-        let clean_actor = actor.trim().trim_start_matches('@').to_lowercase();
+        let clean_actor = sanitize_text(actor.trim().trim_start_matches('@')).to_lowercase();
         let clean_sid = sid.map(str::trim).filter(|s| !s.is_empty());
 
         if let Some(s) = clean_sid {
@@ -1755,6 +1755,7 @@ views:
         card.meta.updated = Local::now().format("%Y-%m-%d").to_string();
 
         let target_store = self.owning_peer(&card).unwrap_or(self);
+        Self::sync_card_sessions(&mut card);
         target_store.write_card(&card)?;
         let to_status = card.meta.status.as_str().to_string();
         if let Err(err) = target_store.log_event(
@@ -1821,13 +1822,15 @@ views:
                         card.meta.sessions.push(entry);
                     }
                 }
+            } else if !prev_owner.eq_ignore_ascii_case(&next_owner) {
+                card.meta.session_id = None;
             }
 
             let now_ts = Local::now().format("%Y-%m-%d %H:%M").to_string();
             let from_part = if prev_owner.is_empty() {
                 "unassigned".to_string()
             } else {
-                format!("`{prev_owner}`")
+                format!("`{}`", sanitize_text(&prev_owner))
             };
             let sess_part = clean_sid
                 .as_deref()

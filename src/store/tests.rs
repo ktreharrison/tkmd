@@ -3344,9 +3344,12 @@ fn test_approver_defaults_to_human_and_updates_via_options() {
     assert_eq!(card.meta.approver, Approver::Human);
 
     let legacy_path = PathBuf::from(&card.path);
-    let legacy_raw = fs::read_to_string(&legacy_path)
-        .unwrap()
-        .replace("approver: human\n", "");
+    let legacy_raw = fs::read_to_string(&legacy_path).unwrap();
+    assert!(
+        legacy_raw.contains("approver: human\n"),
+        "expected serialized card to include approver: human:\n{legacy_raw}"
+    );
+    let legacy_raw = legacy_raw.replace("approver: human\n", "");
     fs::write(&legacy_path, legacy_raw).unwrap();
     let reloaded = TaskStore::read_card(&legacy_path).unwrap();
     assert_eq!(reloaded.meta.approver, Approver::Human);
@@ -3361,6 +3364,10 @@ fn test_approver_defaults_to_human_and_updates_via_options() {
         )
         .unwrap();
     assert_eq!(updated.meta.approver, Approver::Reviewer);
+    assert_eq!(
+        TaskStore::read_card(&legacy_path).unwrap().meta.approver,
+        Approver::Reviewer
+    );
 
     let approved = store.approve_eval("1", Approval::Interactive).unwrap();
     assert_eq!(approved.meta.approver, Approver::Eval);
@@ -3712,6 +3719,149 @@ fn test_reviewer_approval_blocks_stale_git_worktree() {
     assert!(
         err.to_string().contains("output changed"),
         "unexpected error: {err}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_reviewer_approval_rechecks_snapshot_after_eval_and_expected_timestamp() {
+    if !git_available() {
+        return;
+    }
+    let (store, tmp) = reviewer_store("reviewer-eval-mutates", &["codex"]);
+    git(&tmp, &["init"]);
+    fs::write(tmp.join("app.txt"), "v1\n").unwrap();
+
+    store
+        .add_task_with_options(
+            "p1 mutating eval @claude",
+            AddTaskOptions {
+                eval: Some("echo mutated >> app.txt".into()),
+                approver: Some(Approver::Reviewer),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store.claim_task("1", "claude", None, false).unwrap();
+    let mut card = store.find_task("1").unwrap();
+    card.meta.status = TaskStatus::PendingClose;
+    card.meta.receipt = Some(crate::model::ReviewReceipt {
+        snapshot: store.worktree_snapshot(),
+        snapshot_note: None,
+        eval: card.meta.eval.clone(),
+        eval_inputs: store.eval_inputs(card.meta.eval.as_deref()),
+        check_changed: None,
+        eval_result: "passed".to_string(),
+        submitted_by: "claude".to_string(),
+        submitted_at: Local::now().to_rfc3339(),
+    });
+    store.write_card(&card).unwrap();
+
+    let err = store
+        .approve_task_checked("1", "codex", None, Some("2020-01-01T00:00:00Z"))
+        .unwrap_err();
+    assert!(err.to_string().contains("re-submitted"));
+
+    let err2 = store.approve_task("1", "codex", None).unwrap_err();
+    assert!(
+        err2.to_string()
+            .contains("output changed while the eval ran"),
+        "unexpected error: {err2}"
+    );
+    assert_eq!(
+        store.find_task("1").unwrap().meta.status,
+        TaskStatus::PendingClose
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_blank_submitter_and_interactive_non_owner_guards() {
+    let (store, tmp) = reviewer_store("blank-sub-interactive", &["claude", "codex"]);
+    store
+        .add_task_with_options(
+            "p1 reviewer task @claude",
+            AddTaskOptions {
+                eval: Some("exit 0".into()),
+                approver: Some(Approver::Reviewer),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(store.submit_for_review("1", "   ", None, None).is_err());
+
+    store.claim_task("1", "claude", None, false).unwrap();
+    store
+        .submit_for_review("1", "claude", Some("ready"), None)
+        .unwrap();
+
+    let err_interactive = store
+        .complete_task_confirmed("1", "claude", None, Approval::Interactive, None, false)
+        .unwrap_err();
+    assert!(
+        err_interactive.to_string().contains("cannot self-approve"),
+        "unexpected error: {err_interactive}"
+    );
+
+    let mut card = store.find_task("1").unwrap();
+    card.meta.receipt.as_mut().unwrap().submitted_by = "  ".to_string();
+    store.write_card(&card).unwrap();
+    let err_blank = store.approve_task("1", "codex", None).unwrap_err();
+    assert!(
+        err_blank.to_string().contains("missing a submitter"),
+        "unexpected error: {err_blank}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_handoff_clears_session_id_syncs_body_and_reject_sanitizes_owner() {
+    let (store, tmp) = reviewer_store("handoff-clear-sync", &["codex"]);
+    store
+        .add_task(
+            "p1 handoff clear @claude",
+            None,
+            vec![],
+            Some("exit 0".into()),
+            Some("c-old".into()),
+        )
+        .unwrap();
+    store
+        .claim_task("1", "claude", Some("c-old".into()), false)
+        .unwrap();
+
+    let handed = store
+        .handoff_task("1", "codex", "claude", None, Some("taking over"))
+        .unwrap();
+    assert_eq!(handed.meta.owner, "codex");
+    assert!(handed.meta.session_id.is_none());
+    assert!(handed.meta.sessions.contains(&"claude: c-old".to_string()));
+    assert!(
+        handed.body.contains("claude: c-old") || handed.body.contains("c-old"),
+        "returned card body should contain synced Agent Sessions:\n{}",
+        handed.body
+    );
+
+    store
+        .submit_for_review("1", "codex", Some("ready"), Some("x-1".into()))
+        .unwrap();
+    let mut dirty = store.find_task("1").unwrap();
+    dirty.meta.owner = "codex\x1b[31m".to_string();
+    store.write_card(&dirty).unwrap();
+
+    let rejected = store
+        .reject_task("1", "claude", "Requeue cleanly", true)
+        .unwrap();
+    assert_eq!(rejected.meta.status, TaskStatus::Ready);
+    assert!(rejected.meta.owner.is_empty());
+    assert!(rejected.meta.session_id.is_none());
+    assert!(
+        !rejected.body.contains('\x1b'),
+        "control bytes leaked into body:\n{}",
+        rejected.body
     );
 
     let _ = fs::remove_dir_all(&tmp);

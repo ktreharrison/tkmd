@@ -2075,9 +2075,9 @@ pub fn run() -> Result<()> {
                 card.meta.id,
                 card.meta.status.as_str(),
                 if card.meta.owner.is_empty() {
-                    "unassigned"
+                    "unassigned".to_string()
                 } else {
-                    card.meta.owner.as_str()
+                    crate::store::sanitize_text(&card.meta.owner)
                 },
                 crate::store::sanitize_text(&card.meta.title)
             );
