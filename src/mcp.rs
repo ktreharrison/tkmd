@@ -150,7 +150,8 @@ fn handle_message(store: &TaskStore, payload: &str) -> Option<Value> {
                                 "details": { "type": "string", "description": "Optional markdown description" },
                                 "dod": { "type": "array", "items": { "type": "string" }, "description": "Definition of Done checklist items" },
                                 "eval": { "type": "string", "description": "Shell command to verify completion (exit 0 = pass)" },
-                                "session_id": { "type": "string", "description": "Agent session ID or full resume command (e.g. '8y9380573586' or 'claude -r 8y9380573586')" }
+                                "session_id": { "type": "string", "description": "Agent session ID or full resume command (e.g. '8y9380573586' or 'claude -r 8y9380573586')" },
+                                "approver": { "type": "string", "enum": ["human", "reviewer", "eval"], "description": "Approval tier for closing the task (default: human)" }
                             },
                             "required": ["shorthand"]
                         }
@@ -211,15 +212,58 @@ fn handle_message(store: &TaskStore, payload: &str) -> Option<Value> {
                     },
                     {
                         "name": "task_complete",
-                        "description": "Finish your work on a task. Agents cannot mark tasks done: this runs eval and submits to pending-close for human sign-off. It fails if the task is already awaiting sign-off.",
+                        "description": "Finish your work on a task. For human-gated tasks this runs eval and submits to pending-close for human sign-off. For approver=reviewer tasks in pending-close, a configured reviewer (distinct from owner and submitter) can approve with a fresh passing receipt.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "id": { "type": "string", "description": "Task ID (e.g. tk-001)" },
-                                "actor": { "type": "string", "description": "Who completed the task" },
+                                "actor": { "type": "string", "description": "Who completed or is approving the task" },
                                 "note": { "type": "string", "description": "Optional summary or [[wikilink]] to output artifact" }
                             },
                             "required": ["id"]
+                        }
+                    },
+                    {
+                        "name": "task_approve",
+                        "description": "Approve a pending-close task whose approver tier is 'reviewer'. Requires actor to be in global [policy].reviewers, distinct from owner and submitter, with a fresh passing receipt.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string", "description": "Task ID (e.g. tk-001)" },
+                                "actor": { "type": "string", "description": "Configured reviewer handle approving the task" },
+                                "note": { "type": "string", "description": "Optional approval note or [[wikilink]]" },
+                                "expected_submitted_at": { "type": "string", "description": "Optional RFC3339 receipt submitted_at inspected by the reviewer" }
+                            },
+                            "required": ["id", "actor"]
+                        }
+                    },
+                    {
+                        "name": "task_reject",
+                        "description": "Reject a pending-close task back to in-progress (or ready with owner cleared when unassign is true). Invalidates receipt and eval_status and appends feedback to the execution log.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string", "description": "Task ID (e.g. tk-001)" },
+                                "actor": { "type": "string", "description": "Agent or human rejecting the task" },
+                                "note": { "type": "string", "description": "Required rejection feedback" },
+                                "unassign": { "type": "boolean", "description": "Return task to ready and clear owner (default: false)" }
+                            },
+                            "required": ["id", "note"]
+                        }
+                    },
+                    {
+                        "name": "task_handoff",
+                        "description": "Transfer task ownership to another agent or human while preserving prior session history in sessions, appending context to the execution log, and logging a handoff event.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string", "description": "Task ID (e.g. tk-001)" },
+                                "owner": { "type": "string", "description": "Next owner handle (e.g. codex, claude, ken)" },
+                                "actor": { "type": "string", "description": "Agent or human performing the handoff" },
+                                "session_id": { "type": "string", "description": "Optional session ID for the next owner" },
+                                "note": { "type": "string", "description": "Optional handoff context or [[wikilink]]" }
+                            },
+                            "required": ["id", "owner"]
                         }
                     },
                     {
@@ -289,6 +333,7 @@ pub(crate) fn card_summary(c: &crate::model::TaskCard) -> Value {
         "status": m.status.as_str(),
         "owner": m.owner,
         "priority": m.priority,
+        "approver": m.approver.as_str(),
     });
     let obj = v.as_object_mut().expect("summary is an object");
     if let Some(p) = &m.project {
@@ -385,7 +430,22 @@ fn handle_tool_call(store: &TaskStore, name: &str, args: &Value) -> Result<Strin
                 .get("session_id")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
-            let card = store.add_task(shorthand, details, dod, eval, session_id)?;
+            let approver = args
+                .get("approver")
+                .and_then(|v| v.as_str())
+                .map(str::parse::<crate::model::Approver>)
+                .transpose()?;
+            let card = store.add_task_with_options(
+                shorthand,
+                crate::store::AddTaskOptions {
+                    details,
+                    dod,
+                    eval,
+                    session_id,
+                    ships_to: None,
+                    approver,
+                },
+            )?;
             Ok(serde_json::to_string_pretty(&card)?)
         }
         "task_claim" => {
@@ -449,6 +509,47 @@ fn handle_tool_call(store: &TaskStore, name: &str, args: &Value) -> Result<Strin
                 .unwrap_or("agent");
             let note = args.get("note").and_then(|v| v.as_str());
             let card = store.complete_task(id, actor, note)?;
+            Ok(serde_json::to_string_pretty(&card)?)
+        }
+        "task_approve" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let actor = args.get("actor").and_then(|v| v.as_str()).unwrap_or("");
+            let note = args.get("note").and_then(|v| v.as_str());
+            let expected_submitted_at = args.get("expected_submitted_at").and_then(|v| v.as_str());
+            let card = store.approve_task_checked(id, actor, note, expected_submitted_at)?;
+            Ok(serde_json::to_string_pretty(&card)?)
+        }
+        "task_reject" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let actor = args
+                .get("actor")
+                .and_then(|v| v.as_str())
+                .unwrap_or("agent");
+            let note = args
+                .get("note")
+                .or_else(|| args.get("feedback"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let unassign = args
+                .get("unassign")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let card = store.reject_task(id, actor, note, unassign)?;
+            Ok(serde_json::to_string_pretty(&card)?)
+        }
+        "task_handoff" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let owner = args.get("owner").and_then(|v| v.as_str()).unwrap_or("");
+            let actor = args
+                .get("actor")
+                .and_then(|v| v.as_str())
+                .unwrap_or("agent");
+            let session_id = args
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let note = args.get("note").and_then(|v| v.as_str());
+            let card = store.handoff_task(id, owner, actor, session_id, note)?;
             Ok(serde_json::to_string_pretty(&card)?)
         }
         "task_dod_check" => {
@@ -849,6 +950,135 @@ mod tests {
         assert_eq!(no_method["id"], 3);
         let not_object = handle_message(&store, "[1,2]").unwrap();
         assert_eq!(not_object["error"]["code"], -32600);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_mcp_orchestration_primitives_approve_reject_handoff() {
+        let (mut store, tmp) = setup_test_store("orchestration");
+        store.scope = CardScope::Global;
+        store.config.policy.reviewers = vec!["codex".to_string(), "claude".to_string()];
+
+        let added: Value = serde_json::from_str(
+            &handle_tool_call(
+                &store,
+                "task_add",
+                &json!({
+                    "shorthand": "p1 Reviewer gated task @claude",
+                    "eval": "exit 0",
+                    "approver": "reviewer"
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(added["approver"], "reviewer");
+
+        let list: Value =
+            serde_json::from_str(&handle_tool_call(&store, "task_list", &json!({})).unwrap())
+                .unwrap();
+        assert_eq!(list["tasks"][0]["approver"], "reviewer");
+
+        handle_tool_call(
+            &store,
+            "task_add",
+            &json!({ "shorthand": "p1 Downstream needs:1" }),
+        )
+        .unwrap();
+
+        handle_tool_call(
+            &store,
+            "task_claim",
+            &json!({ "id": "1", "owner": "claude", "session_id": "c-1" }),
+        )
+        .unwrap();
+        handle_tool_call(
+            &store,
+            "task_submit_review",
+            &json!({ "id": "1", "actor": "claude", "note": "Ready", "session_id": "c-1" }),
+        )
+        .unwrap();
+
+        assert!(
+            handle_tool_call(
+                &store,
+                "task_approve",
+                &json!({ "id": "1", "actor": "claude" })
+            )
+            .is_err(),
+            "owner must not self-approve"
+        );
+
+        assert!(
+            handle_tool_call(
+                &store,
+                "task_reject",
+                &json!({ "id": "1", "actor": "codex", "note": "   " })
+            )
+            .is_err(),
+            "empty feedback must fail"
+        );
+
+        let rejected: Value = serde_json::from_str(
+            &handle_tool_call(
+                &store,
+                "task_reject",
+                &json!({ "id": "1", "actor": "codex", "note": "Fix edge case" }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rejected["status"], "in-progress");
+        assert!(rejected.get("receipt").is_none());
+
+        let handed: Value = serde_json::from_str(
+            &handle_tool_call(
+                &store,
+                "task_handoff",
+                &json!({
+                    "id": "1",
+                    "owner": "hermes",
+                    "actor": "claude",
+                    "session_id": "h-1",
+                    "note": "Please finish edge case"
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(handed["owner"], "hermes");
+        assert_eq!(handed["session_id"], "h-1");
+        assert!(
+            handed["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "claude: c-1")
+        );
+
+        handle_tool_call(
+            &store,
+            "task_submit_review",
+            &json!({ "id": "1", "actor": "hermes", "note": "Fixed" }),
+        )
+        .unwrap();
+
+        let approved: Value = serde_json::from_str(
+            &handle_tool_call(
+                &store,
+                "task_approve",
+                &json!({ "id": "1", "actor": "codex", "note": "LGTM" }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(approved["status"], "done");
+        assert_eq!(approved["approval"], "reviewer:codex");
+        assert_eq!(
+            store.find_task("2").unwrap().meta.status,
+            crate::model::TaskStatus::Ready
+        );
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

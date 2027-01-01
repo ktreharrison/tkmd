@@ -137,21 +137,29 @@ Who is calling does not come from the `--actor` name. Approval is decided by how
 - An agent can no longer close a task as your proxy. Approve the check with `tk auto`, or close it yourself at the terminal.
 - This is a workflow harness, not authentication. An agent runs as your OS user, and one that allocates its own pseudo-terminal can pass the terminal check.
 
+- **Approval tiers (`approver: human | reviewer | eval`)**: Tasks default to `human` sign-off.
+  - `human`: only a person at an interactive terminal (`tk d`) or approved non-TTY runner closes the task.
+  - `reviewer`: a configured reviewer listed in global `[policy].reviewers` may approve `pending-close` -> `done` via `tk d -a <reviewer>` or MCP (`task_approve` / `task_complete`) only when `actor != owner`, `actor != receipt.submitted_by` (strict separation of duties), and the receipt is fresh and passing (including snapshot, eval command, pinned inputs, and `stale_eval_days` age check). Interactive terminal sign-off by `default_owner` (`tk d <id>`) remains an explicit human override.
+  - `eval`: used with `tk auto` so a human-approved eval closes the task automatically when submitted passing. Setting `--approver eval` without `tk auto` never bypasses human approval.
+- **Rejection loop (`tk reject` / `tk rej` / MCP `task_reject`)**: Moves a `pending-close` task back to `in-progress` (or `ready` with cleared `owner` when `--unassign` is passed). Requires non-empty feedback, invalidates `receipt` and `eval_status`, appends feedback to `## Execution Log`, and appends a `rejected` event to `.events.jsonl`.
+- **Clean handoff (`tk handoff` / `tk ho` / MCP `task_handoff`)**: Transfers `owner` to the next agent or human on an open task, preserves prior session history in `sessions`, updates `session_id` only when explicitly passed (without leaking caller environment variables), appends context/wikilinks to `## Execution Log`, and appends a `handoff` event to `.events.jsonl`.
+
 ```toml
 [policy]
 require_eval = true            # no-eval tasks cannot reach pending-close
 eval_timeout_secs = 600        # kill a hung eval (and its children); 0 = no limit
 allow_non_tty_yes = false      # set true to allow `tk d -y` / `tk auto -y` in Raycast/Obsidian when no agent env vars exist
 assign_on_claim = false        # set true to leave new tasks unassigned unless `@owner` is given; `tk c` assigns them
-stale_eval_days = 7            # warn at sign-off when a receipt is at least N days old; 0 disables
+stale_eval_days = 7            # warn at sign-off (and block reviewer approval) when a receipt is at least N days old; 0 disables
 agent_session_vars = []        # extra agent-session env vars (global config only)
+reviewers = []                 # reviewer handles allowed to approve `approver: reviewer` tasks (global config only)
 
 # [policy.agent_commands.my-agent]   # custom resume/continue templates (global config only)
 # continue_cmd = "my-agent -c"
 # resume_cmd = "my-agent --resume {sid}"
 ```
 
-Like `[hooks]`, `agent_session_vars` and `agent_commands` are honored only in the user's global config (`~/.config/tkmd/config.toml`), never in a repo-local `.tkmd.toml`, so a cloned repository cannot persist secret env var values into task cards or hijack `tk u` commands.
+Like `[hooks]`, `reviewers`, `agent_session_vars`, and `agent_commands` are honored only in the user's global config (`~/.config/tkmd/config.toml`), never in a repo-local `.tkmd.toml`, so a cloned repository cannot grant reviewer authority, persist secret env var values into task cards, or hijack `tk u` commands.
 
 #### Hooks: run a command after sign-off
 
@@ -304,6 +312,9 @@ Primary MCP tools:
 - `task_claim`: Assign an agent and record a session ID.
 - `task_eval`: Run automated shell test commands.
 - `task_submit_review`: Move a task to `pending-close` with notes and artifact links.
+- `task_approve`: Approve a `pending-close` task whose `approver` is `reviewer`, enforcing global `[policy].reviewers`, separation of duties (`actor != owner` and `actor != submitted_by`), and a fresh passing receipt.
+- `task_reject`: Return a `pending-close` task to `in-progress` (or `ready` with owner cleared when `unassign: true`), invalidating receipt and `eval_status` and appending feedback.
+- `task_handoff`: Transfer task ownership to another owner while preserving prior session history in `sessions` and appending handoff context.
 - `task_note`: Append a note to a task's execution log (for example, why the work differs from the spec). It cannot change the spec, DoD, eval, owner or status; `tk d` shows notes added since the claim.
 - `task_dod_check`: Check or uncheck an individual Definition of Done item by 1-based index (mirrors `tk dod <id> <index> [--uncheck]`).
 - `task_list` returns compact summaries (no body) unless `detail: "full"`; `limit` caps the count. `task_get` returns one full card.

@@ -208,6 +208,8 @@ pub struct Policy {
     pub agent_session_vars: Vec<String>,
     #[serde(default)]
     pub agent_commands: BTreeMap<String, crate::model::AgentCommand>,
+    #[serde(default)]
+    pub reviewers: Vec<String>,
 }
 
 impl Default for Policy {
@@ -220,6 +222,7 @@ impl Default for Policy {
             stale_eval_days: default_stale_eval_days(),
             agent_session_vars: Vec::new(),
             agent_commands: BTreeMap::new(),
+            reviewers: Vec::new(),
         }
     }
 }
@@ -297,6 +300,19 @@ mod tests {
         let parsed: AppConfig = toml::from_str(&text).expect("round-tripped config must parse");
         assert!(parsed.policy.agent_session_vars.is_empty());
         assert!(parsed.policy.agent_commands.is_empty());
+        assert!(parsed.policy.reviewers.is_empty());
+    }
+
+    #[test]
+    fn reviewers_round_trip_when_populated() {
+        let mut cfg = AppConfig::default();
+        cfg.policy.reviewers = vec!["reviewer-a".to_string(), "reviewer-b".to_string()];
+        let text = toml::to_string_pretty(&cfg).expect("populated config must serialize");
+        let parsed: AppConfig = toml::from_str(&text).expect("round-tripped config must parse");
+        assert_eq!(
+            parsed.policy.reviewers,
+            vec!["reviewer-a".to_string(), "reviewer-b".to_string()]
+        );
     }
 
     #[test]

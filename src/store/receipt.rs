@@ -1,7 +1,7 @@
-use crate::model::{ReviewReceipt, TaskCard, TaskStatus};
-use crate::store::TaskStore;
+use crate::model::{Approver, ReviewReceipt, TaskCard, TaskStatus};
 use crate::store::config::Approval;
 use crate::store::eval::has_eval;
+use crate::store::{CardLock, MAX_NOTE_CHARS, TaskStore, sanitize_text};
 use anyhow::{Context, Result, bail};
 use chrono::Local;
 use std::fs;
@@ -303,7 +303,10 @@ impl TaskStore {
                 open.join(", ")
             );
         }
-        let submitter = actor.trim().trim_start_matches('@').to_lowercase();
+        let submitter = sanitize_text(actor.trim().trim_start_matches('@')).to_lowercase();
+        if submitter.is_empty() {
+            bail!("Submitter actor cannot be empty");
+        }
         if card.meta.status == TaskStatus::InProgress
             && !card.meta.owner.eq_ignore_ascii_case(&submitter)
         {
@@ -496,6 +499,7 @@ impl TaskStore {
         card.meta.claimed_eval = Some(eval.clone());
         card.meta.claimed_eval_inputs = inputs;
         card.meta.check_pinned_at = Some(Local::now().to_rfc3339());
+        card.meta.approver = Approver::Eval;
         card.meta.updated = Local::now().format("%Y-%m-%d").to_string();
         card.body = format!(
             "{}\n- `{}`: Auto-accept on: closes when eval `{}` passes (approved by `{}`).",
@@ -525,6 +529,10 @@ impl TaskStore {
         let mut card = Self::read_card(Path::new(&found.path))?;
         card.scope = found.scope;
         if card.meta.approved_eval.take().is_some() {
+            card.meta.approved_eval_inputs.clear();
+            if card.meta.approver == Approver::Eval {
+                card.meta.approver = Approver::Human;
+            }
             card.body = format!(
                 "{}\n- `{}`: Auto-accept off: manual sign-off required.",
                 card.body.trim_end(),
@@ -544,6 +552,366 @@ impl TaskStore {
             )?;
         }
         Ok(card)
+    }
+
+    fn verify_pending_close_receipt(
+        &self,
+        card: &TaskCard,
+        expected: Option<&ReviewReceipt>,
+        accept_changed_eval: bool,
+        enforce_fresh_age: bool,
+    ) -> Result<ReviewReceipt> {
+        let receipt = card.meta.receipt.clone().with_context(|| {
+            format!(
+                "{} has no review receipt (submitted before receipts existed). Re-submit with `tk review {}`",
+                card.meta.id, card.meta.id
+            )
+        })?;
+        if let Some(shown) = expected
+            && *shown != receipt
+        {
+            bail!(
+                "Cannot approve {}: it changed since you reviewed it (re-submitted at {}). Run `tk d {}` again to see the new receipt",
+                card.meta.id,
+                receipt.submitted_at,
+                card.meta.id
+            );
+        }
+        if receipt.eval != card.meta.eval {
+            bail!(
+                "Cannot approve {}: the eval command changed after it was submitted. Re-submit with `tk review {}`",
+                card.meta.id,
+                card.meta.id
+            );
+        }
+        let now_inputs = self.eval_inputs(card.meta.eval.as_deref());
+        if let Some(change) = describe_check_change(
+            receipt.eval.as_deref(),
+            &receipt.eval_inputs,
+            card.meta.eval.as_deref(),
+            &now_inputs,
+        ) {
+            bail!(
+                "Cannot approve {}: the check changed after it was submitted ({}). Re-submit with `tk review {}`",
+                card.meta.id,
+                change,
+                card.meta.id
+            );
+        }
+        if let Some(change) = &receipt.check_changed
+            && !accept_changed_eval
+        {
+            bail!(
+                "Cannot approve {}: its check changed since it was claimed ({}). If you accept the new check, run `tk d {} --accept-changed-eval`",
+                card.meta.id,
+                change,
+                card.meta.id
+            );
+        }
+        if receipt.snapshot.is_some() && self.worktree_snapshot() != receipt.snapshot {
+            bail!(
+                "Cannot approve {}: the output changed since the eval passed (receipt {}). Re-submit with `tk review {}`",
+                card.meta.id,
+                receipt.snapshot.as_deref().unwrap_or("none"),
+                card.meta.id
+            );
+        }
+        if has_eval(card) {
+            if receipt.eval_result != "passed" {
+                bail!(
+                    "Cannot approve {}: review receipt eval_result is `{}` (expected `passed`). Re-submit with `tk review {}`",
+                    card.meta.id,
+                    receipt.eval_result,
+                    card.meta.id
+                );
+            }
+        } else if self.config.policy.require_eval {
+            bail!(
+                "Cannot approve {}: [policy].require_eval is on and the task has no eval command",
+                card.meta.id
+            );
+        } else if !matches!(receipt.eval_result.as_str(), "no-eval" | "passed") {
+            bail!(
+                "Cannot approve {}: review receipt eval_result is `{}`. Re-submit with `tk review {}`",
+                card.meta.id,
+                receipt.eval_result,
+                card.meta.id
+            );
+        }
+        if enforce_fresh_age && self.config.policy.stale_eval_days > 0 {
+            if chrono::DateTime::parse_from_rfc3339(&receipt.submitted_at).is_err() {
+                bail!(
+                    "Cannot approve {}: review receipt timestamp `{}` is unreadable. Re-submit with `tk review {}`",
+                    card.meta.id,
+                    receipt.submitted_at,
+                    card.meta.id
+                );
+            }
+            if let Some(days) = stale_eval_days(card, self.config.policy.stale_eval_days) {
+                bail!(
+                    "Cannot approve {}: review receipt is stale ({}d old, limit {}d). Re-submit with `tk review {}`",
+                    card.meta.id,
+                    days,
+                    self.config.policy.stale_eval_days,
+                    card.meta.id
+                );
+            }
+        }
+        Ok(receipt)
+    }
+
+    #[cfg(test)]
+    pub fn approve_task(&self, query: &str, actor: &str, note: Option<&str>) -> Result<TaskCard> {
+        self.approve_task_checked(query, actor, note, None)
+    }
+
+    pub fn approve_task_checked(
+        &self,
+        query: &str,
+        actor: &str,
+        note: Option<&str>,
+        expected_submitted_at: Option<&str>,
+    ) -> Result<TaskCard> {
+        let found = self.find_task(query)?;
+        if let Some(peer) = self.owning_peer(&found) {
+            return peer.approve_task_checked(&found.meta.id, actor, note, expected_submitted_at);
+        }
+        let lock = Self::lock_card(Path::new(&found.path))?;
+        let mut card = Self::read_card(Path::new(&found.path))?;
+        card.scope = found.scope;
+        if card.meta.status != TaskStatus::PendingClose {
+            bail!(
+                "Cannot approve {}: status is `{}` (expected `pending-close`)",
+                card.meta.id,
+                card.meta.status.as_str()
+            );
+        }
+        self.approve_pending_close_as_reviewer(
+            lock,
+            &mut card,
+            actor,
+            note,
+            None,
+            expected_submitted_at,
+        )
+    }
+
+    fn approve_pending_close_as_reviewer(
+        &self,
+        lock: CardLock,
+        card: &mut TaskCard,
+        actor: &str,
+        note: Option<&str>,
+        expected: Option<&ReviewReceipt>,
+        expected_submitted_at: Option<&str>,
+    ) -> Result<TaskCard> {
+        let open = self.open_blockers(card)?;
+        if !open.is_empty() {
+            bail!(
+                "Cannot approve {}: still blocked by open task(s): {}",
+                card.meta.id,
+                open.join(", ")
+            );
+        }
+        if card.meta.approver != Approver::Reviewer {
+            bail!(
+                "{} is awaiting human sign-off (approver: {}). Only `tk done {}` run by a person at an interactive terminal can close it",
+                card.meta.id,
+                card.meta.approver,
+                card.meta.id
+            );
+        }
+        let clean_actor = sanitize_text(actor.trim().trim_start_matches('@')).to_lowercase();
+        if !self.is_configured_reviewer(&clean_actor) {
+            bail!(
+                "Cannot approve {}: `{}` is not in global [policy].reviewers",
+                card.meta.id,
+                clean_actor
+            );
+        }
+        let receipt = self.verify_pending_close_receipt(card, expected, false, true)?;
+        if let Some(exp) = expected_submitted_at
+            && receipt.submitted_at != exp
+        {
+            bail!(
+                "Cannot approve {}: task was re-submitted at {} (expected {}). Re-inspect before approving",
+                card.meta.id,
+                receipt.submitted_at,
+                exp
+            );
+        }
+        let clean_owner = card
+            .meta
+            .owner
+            .trim()
+            .trim_start_matches('@')
+            .to_lowercase();
+        let clean_submitter = receipt
+            .submitted_by
+            .trim()
+            .trim_start_matches('@')
+            .to_lowercase();
+        if !clean_owner.is_empty() && clean_actor == clean_owner {
+            bail!(
+                "Cannot approve {}: reviewer `{}` cannot self-approve a task they own",
+                card.meta.id,
+                clean_actor
+            );
+        }
+        if clean_submitter.is_empty() {
+            bail!(
+                "Cannot approve {}: review receipt is missing a submitter identity. Re-submit with `tk review {}`",
+                card.meta.id,
+                card.meta.id
+            );
+        }
+        if clean_actor == clean_submitter {
+            bail!(
+                "Cannot approve {}: reviewer `{}` cannot self-approve a task they submitted",
+                card.meta.id,
+                clean_actor
+            );
+        }
+        let original_raw = fs::read_to_string(&card.path)
+            .with_context(|| format!("Failed to read task file {:?}", card.path))?;
+        let (passed, eval_out) = self.eval_card(card, &clean_actor)?;
+        if !passed {
+            self.write_card(card)?;
+            bail!(
+                "Cannot approve {} - Automated Eval FAILED: {}",
+                card.meta.id,
+                eval_out
+            );
+        }
+        if receipt.snapshot.is_some() && self.worktree_snapshot() != receipt.snapshot {
+            bail!(
+                "Cannot approve {}: the output changed while the eval ran (receipt {}). Re-submit with `tk review {}`",
+                card.meta.id,
+                receipt.snapshot.as_deref().unwrap_or("none"),
+                card.meta.id
+            );
+        }
+
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        let now_ts = Local::now().format("%Y-%m-%d %H:%M").to_string();
+        let approval_label = format!("reviewer:{}", clean_actor);
+        card.meta.status = TaskStatus::Done;
+        card.meta.updated = today.clone();
+        card.meta.approval = Some(approval_label.clone());
+        card.body = card.body.replace("- [ ] ", "- [x] ");
+        let summary_suffix = match note {
+            Some(n) if !n.trim().is_empty() => {
+                format!(": {}", sanitize_text(n.trim()))
+            }
+            _ => String::new(),
+        };
+        card.body = format!(
+            "{}\n- `{}`: Approved (`done`) by `{}` (approval `{}`){}.",
+            card.body.trim_end(),
+            now_ts,
+            clean_actor,
+            approval_label,
+            summary_suffix
+        );
+
+        self.write_card(card)?;
+        if let Err(err) = self.log_event(
+            &card.meta.id,
+            "approved",
+            &clean_actor,
+            card.meta.session_id.as_deref(),
+            Some("pending-close"),
+            "done",
+            Some(true),
+            &card.meta.title,
+        ) {
+            if let Err(rb_err) =
+                crate::store::rewrite_file_atomically(Path::new(&card.path), &original_raw)
+            {
+                bail!("{err:#}; card rollback also failed: {rb_err:#}");
+            }
+            return Err(err);
+        }
+        drop(lock);
+
+        let unblocked = self.cascade_unblock(&card.meta.id, &today, &now_ts);
+        self.note_completion(card, note);
+        unblocked?;
+        Ok(card.clone())
+    }
+
+    pub fn reject_task(
+        &self,
+        query: &str,
+        actor: &str,
+        feedback: &str,
+        unassign: bool,
+    ) -> Result<TaskCard> {
+        let clean_feedback =
+            sanitize_text(&feedback.split_whitespace().collect::<Vec<_>>().join(" "));
+        if clean_feedback.is_empty() {
+            bail!("Rejection feedback cannot be empty");
+        }
+        if clean_feedback.chars().count() > MAX_NOTE_CHARS {
+            bail!(
+                "Rejection feedback is longer than {} characters",
+                MAX_NOTE_CHARS
+            );
+        }
+        let clean_actor = sanitize_text(actor.trim().trim_start_matches('@')).to_lowercase();
+        if clean_actor.is_empty() {
+            bail!("Actor cannot be empty");
+        }
+        self.mutate_open_card_locked(query, "only `pending-close` tasks can be rejected", |card| {
+            if card.meta.status != TaskStatus::PendingClose {
+                bail!(
+                    "Cannot reject {}: status is `{}`, only `pending-close` tasks can be rejected",
+                    card.meta.id,
+                    card.meta.status.as_str()
+                );
+            }
+            let prev_owner = card.meta.owner.clone();
+            let prev_sid = card.meta.session_id.clone();
+            card.meta.receipt = None;
+            card.meta.eval_status = None;
+            let now_ts = Local::now().format("%Y-%m-%d %H:%M").to_string();
+            if unassign {
+                if !prev_owner.is_empty() {
+                    Self::record_session_on_card(card, &prev_owner, prev_sid.as_deref());
+                }
+                card.meta.status = TaskStatus::Ready;
+                card.meta.owner.clear();
+                card.meta.session_id = None;
+                let from_owner = if prev_owner.is_empty() {
+                    "(unassigned)".to_string()
+                } else {
+                    format!("(unassigned from `{}`)", sanitize_text(&prev_owner))
+                };
+                card.body = format!(
+                    "{}\n- `{}`: Rejected by `{}` -> `ready` {}: {}.",
+                    card.body.trim_end(),
+                    now_ts,
+                    clean_actor,
+                    from_owner,
+                    clean_feedback
+                );
+            } else {
+                card.meta.status = TaskStatus::InProgress;
+                card.body = format!(
+                    "{}\n- `{}`: Rejected by `{}` -> `in-progress` (owner `{}`): {}.",
+                    card.body.trim_end(),
+                    now_ts,
+                    clean_actor,
+                    sanitize_text(&card.meta.owner),
+                    clean_feedback
+                );
+            }
+            Ok(crate::store::CardMutationEvent {
+                action: "rejected",
+                actor: clean_actor,
+                session_id: None,
+            })
+        })
     }
 
     pub fn complete_task(&self, query: &str, actor: &str, note: Option<&str>) -> Result<TaskCard> {
@@ -588,15 +956,32 @@ impl TaskStore {
         let prev = card.meta.status.as_str().to_string();
 
         if approval == Approval::Untrusted {
-            drop(lock);
             if card.meta.status == TaskStatus::PendingClose {
+                if card.meta.approver == Approver::Reviewer {
+                    return self.approve_pending_close_as_reviewer(
+                        lock, &mut card, actor, note, expected, None,
+                    );
+                }
+                drop(lock);
                 bail!(
                     "{} is awaiting human sign-off. Only `tk done {}` run by a person at an interactive terminal can close it",
                     card.meta.id,
                     card.meta.id
                 );
             }
+            drop(lock);
             return self.submit_for_review(query, actor, note, None);
+        }
+
+        if card.meta.status == TaskStatus::PendingClose
+            && card.meta.approver == Approver::Reviewer
+            && !actor
+                .trim()
+                .trim_start_matches('@')
+                .eq_ignore_ascii_case(&owner)
+        {
+            return self
+                .approve_pending_close_as_reviewer(lock, &mut card, actor, note, expected, None);
         }
 
         if !card.meta.owner.eq_ignore_ascii_case(&owner)
@@ -621,61 +1006,7 @@ impl TaskStore {
                 bail!("{} is already `{}`", card.meta.id, prev);
             }
             TaskStatus::PendingClose => {
-                let receipt = card.meta.receipt.clone().with_context(|| {
-                    format!(
-                        "{} has no review receipt (submitted before receipts existed). Re-submit with `tk review {}`",
-                        card.meta.id, card.meta.id
-                    )
-                })?;
-                if let Some(shown) = expected
-                    && *shown != receipt
-                {
-                    bail!(
-                        "Cannot approve {}: it changed since you reviewed it (re-submitted at {}). Run `tk d {}` again to see the new receipt",
-                        card.meta.id,
-                        receipt.submitted_at,
-                        card.meta.id
-                    );
-                }
-                if receipt.eval != card.meta.eval {
-                    bail!(
-                        "Cannot approve {}: the eval command changed after it was submitted. Re-submit with `tk review {}`",
-                        card.meta.id,
-                        card.meta.id
-                    );
-                }
-                let now_inputs = self.eval_inputs(card.meta.eval.as_deref());
-                if let Some(change) = describe_check_change(
-                    receipt.eval.as_deref(),
-                    &receipt.eval_inputs,
-                    card.meta.eval.as_deref(),
-                    &now_inputs,
-                ) {
-                    bail!(
-                        "Cannot approve {}: the check changed after it was submitted ({}). Re-submit with `tk review {}`",
-                        card.meta.id,
-                        change,
-                        card.meta.id
-                    );
-                }
-                if let Some(change) = &receipt.check_changed
-                    && !accept_changed_eval
-                {
-                    bail!(
-                        "Cannot approve {}: its check changed since it was claimed ({}). If you accept the new check, run `tk d {} --accept-changed-eval`",
-                        card.meta.id,
-                        change,
-                        card.meta.id
-                    );
-                }
-                if receipt.snapshot.is_some() && self.worktree_snapshot() != receipt.snapshot {
-                    bail!(
-                        "Cannot approve {}: the output changed since the eval passed (receipt {}). Re-submit with `tk review {}`",
-                        card.meta.id,
-                        receipt.snapshot.as_deref().unwrap_or("none"),
-                        card.meta.id
-                    );
-                }
+                self.verify_pending_close_receipt(&card, expected, accept_changed_eval, false)?;
             }
             _ => {
                 if self.config.policy.require_eval && !has_eval(&card) {

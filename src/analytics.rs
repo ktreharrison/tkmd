@@ -350,6 +350,9 @@ pub fn print_history(
             }
             "pending-close" => format!("{BOLD}{PURPLE}◐ review     {RESET}"),
             "completed" => format!("{BOLD}{GREEN}✓ completed  {RESET}"),
+            "approved" => format!("{BOLD}{GREEN}✓ approved   {RESET}"),
+            "rejected" => format!("{BOLD}{RED}↩ rejected   {RESET}"),
+            "handoff" => format!("{AQUA}⇄ handoff    {RESET}"),
             "note" => format!("{AQUA}✎ note       {RESET}"),
             other => format!("{:<13}", truncate_vis(other, 13)),
         };
@@ -491,7 +494,15 @@ pub fn compute_stats_from_data(
                     active_durations.push((ts - *cl_ts).num_seconds().max(0));
                 }
             }
-            "completed" => {
+            "rejected" => {
+                review_at.remove(&ev.id);
+                if ev.to_status == "in-progress" {
+                    claimed_at.insert(ev.id.clone(), ts);
+                } else {
+                    claimed_at.remove(&ev.id);
+                }
+            }
+            "completed" | "approved" | "auto-accepted" => {
                 if let Some(rev_ts) = review_at.get(&ev.id) {
                     completed_review_waits.push((ts - *rev_ts).num_seconds().max(0));
                 } else if let Some(cl_ts) = claimed_at.get(&ev.id) {
@@ -1945,6 +1956,7 @@ mod tests {
                 claimed_eval: None,
                 receipt: None,
                 approval: None,
+                approver: crate::model::Approver::Human,
                 ships_to: None,
                 approved_eval: None,
                 claimed_eval_inputs: Default::default(),
@@ -1984,6 +1996,7 @@ mod tests {
                 claimed_eval: None,
                 receipt: None,
                 approval: None,
+                approver: crate::model::Approver::Human,
                 ships_to: None,
                 approved_eval: None,
                 claimed_eval_inputs: Default::default(),
@@ -2396,5 +2409,30 @@ mod tests {
         assert_eq!(report.completed_review_wait_mean_secs, Some(60));
         assert_eq!(report.active_review_wait_count, 1);
         assert_eq!(report.active_review_wait_mean_secs, Some(7200));
+    }
+
+    #[test]
+    fn test_stats_resets_claimed_at_on_reject() {
+        let make_ev = |ts: &str, action: &str, to_status: &str| crate::model::TaskEvent {
+            timestamp: ts.to_string(),
+            id: "tk-001".to_string(),
+            action: action.to_string(),
+            actor: "agent".to_string(),
+            session_id: None,
+            from_status: None,
+            to_status: to_status.to_string(),
+            eval_passed: None,
+            title: "t".to_string(),
+        };
+        let events = vec![
+            make_ev("2026-10-01T10:00:00Z", "created", "ready"),
+            make_ev("2026-10-01T10:01:00Z", "claimed", "in-progress"),
+            make_ev("2026-10-01T10:05:00Z", "pending-close", "pending-close"),
+            make_ev("2026-10-01T11:00:00Z", "rejected", "in-progress"),
+            make_ev("2026-10-01T11:02:00Z", "pending-close", "pending-close"),
+        ];
+        let now = DateTime::parse_from_rfc3339("2026-10-01T12:00:00Z").unwrap();
+        let report = compute_stats_from_data(&[], &events, "ken", now);
+        assert_eq!(report.active_duration_mean_secs, Some(180));
     }
 }

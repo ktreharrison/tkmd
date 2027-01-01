@@ -64,6 +64,9 @@ All active tasks live as atomic Markdown cards in `tasks/tk-XXX-*.md` (and rende
    tk dep --mermaid       # Outputs standard Mermaid flowchart
    ```
    - **MCP `task_list` / `task_get`**: list returns `{tasks, total, next_offset}` with compact summaries, 100 per page; pass `offset` for the next page, and call `task_get` for the one card you will work on instead of `detail: "full"`.
+   - **Approval tiers (`--approver human | reviewer | eval`)**: Tasks default to `human`. On `approver: reviewer` tasks, a reviewer listed in global `[policy].reviewers` (never repo `.tkmd.toml`) may approve `pending-close` -> `done` via `tk d -a <reviewer>` or MCP `task_approve` / `task_complete`, provided `actor != owner`, `actor != receipt.submitted_by`, and the receipt is fresh and passing.
+   - **Reject back into work (`tk reject` / `tk rej` / MCP `task_reject`)**: Use `tk rej <id> -a <actor> -n "<feedback>" [--unassign]` to return a `pending-close` task to `in-progress` (or `ready` with owner cleared). This invalidates `receipt` and `eval_status`.
+   - **Clean handoff (`tk handoff` / `tk ho` / MCP `task_handoff`)**: Use `tk ho <id> -o <next-owner> [-a <actor>] [-s <sid>] [-n "<context>"]` to transfer ownership while preserving prior session history in `sessions`.
    - Never edit task cards or `.events.jsonl` directly: `tk doctor` flags state the event log does not explain.
    - **MCP Tool `task_cpm`**: AI agents can query project duration, critical path sequences, and task schedule buffers directly without diagrams or shell execution.
    - In `todo.txt` syntax, tasks can declare dependencies with `needs:1,2`, `after:1,2`, or `dep:1,2`.

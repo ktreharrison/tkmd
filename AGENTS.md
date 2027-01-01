@@ -98,7 +98,22 @@ tk r 1 -a <agent-name> -s "<session-id>" -n "Implemented auth middleware. Tests 
 *(MCP equivalent: `task_submit_review({ id: "tk-001", actor: "<agent-name>", note: "..." })`)*
 
 > [!CAUTION]
-> Do not attempt to run `tk d` or `task_complete`. Non-human actors are intercepted by `tkmd`'s guardrail hook and routed to `pending-close`. Because `tkmd` runs as the same OS user, the terminal check is a workflow harness, not authentication; an agent that allocates a pseudo-terminal can satisfy it. See [docs/design.md#trust-model](docs/design.md#trust-model).
+> Do not attempt to run `tk d` or `task_complete` on `human`-gated tasks. Non-human actors are intercepted by `tkmd`'s guardrail hook and routed to `pending-close`. Because `tkmd` runs as the same OS user, the terminal check is a workflow harness, not authentication; an agent that allocates a pseudo-terminal can satisfy it. See [docs/design.md#trust-model](docs/design.md#trust-model).
+
+### Step 6: Agent-to-Agent Orchestration Primitives
+
+- **Approval tiers (`--approver human | reviewer | eval`)**: Tasks default to `human`. Set `--approver reviewer` on `tk a` or `tk set` to let a configured reviewer close `pending-close` -> `done` via `tk d -a <reviewer>` or MCP `task_approve` / `task_complete`. The reviewer must appear in global `[policy].reviewers` (`~/.config/tkmd/config.toml` only, ignored in repo `.tkmd.toml`), must be distinct from both `owner` and `receipt.submitted_by`, and the receipt must be fresh and passing.
+- **Rejection loop (`tk reject` / `tk rej` / MCP `task_reject`)**: Return a `pending-close` task to `in-progress` (or `ready` with owner cleared when `--unassign` is set) with required feedback:
+  ```bash
+  tk rej 1 -a codex -n "Add edge-case test before resubmitting"
+  tk rej 1 -a codex -n "Requeue for another agent" --unassign
+  ```
+  Rejection invalidates `receipt` and `eval_status`, appends structured feedback to `## Execution Log`, and writes a `rejected` event to `.events.jsonl`.
+- **Clean handoff (`tk handoff` / `tk ho` / MCP `task_handoff`)**: Transfer ownership while preserving prior session history in `sessions`:
+  ```bash
+  tk ho 1 -o codex -a claude -s "codex-sess-2" -n "Context in [[specs/auth-summary]]"
+  ```
+  Handoff records the prior owner/session in `sessions`, updates `session_id` only when provided, appends context to `## Execution Log`, and writes a `handoff` event to `.events.jsonl`.
 
 ---
 

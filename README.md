@@ -116,16 +116,18 @@ tk u 1                                              # Reopen attached agent sess
 | `tk ls [--json [--compact]]` | `tk l` | List tasks; `--compact` emits metadata-only JSON summaries |
 | `tk show <id> [--list] [--json]` | `tk s <id>` | Full card details, DoD checklist, session command, and log table (`--list` for bullets) |
 | `tk watch` | `tk w` | Live auto-resizing dashboard |
-| `tk add p1 Title +proj @owner due:tomorrow` | `tk a ...` | Create a task using `todo.txt` shorthand (`p0`/`p1`/`p2`, `dur:45m`, `needs:1,2`) |
+| `tk add p1 Title +proj @owner due:tomorrow` | `tk a ...` | Create a task using `todo.txt` shorthand (`p0`/`p1`/`p2`, `dur:45m`, `needs:1,2`, `--approver human\|reviewer\|eval`) |
 | `tk claim <id> -o <owner> -s <sid>` | `tk c <id>` | Claim task (`in-progress`) and attach agent session ID |
 | `tk resume <id>` | `tk u <id>` | Resume attached AI session (`-p` prints command, `-c` continues latest) |
 | `tk eval <id>` / `tk eval --dry-run <id>` | `tk eval` | Run `eval` command (`--dry-run` checks syntax, binaries, and pinned files without running) |
 | `tk dod <id> <index> [--uncheck]` | `tk check` | Check or uncheck an individual DoD item (MCP: `task_dod_check`) |
 | `tk note <id> "why X instead of Y"` | `tk note` | Append an execution log note without touching spec/DoD/eval (MCP: `task_note`) |
 | `tk review [<id>] [--json]` | `tk r` | Submit task(s) to `pending-close`, or list pending sign-off queue |
-| `tk done <ids>` / `tk done --pending` | `tk d` | Human sign-off at terminal (`-y` skips prompt; bulk sign-off summarizes once) |
+| `tk reject <id> -a <actor> -n <feedback> [--unassign]` | `tk rej` | Return a `pending-close` task to `in-progress` (or `ready` with owner cleared), invalidating receipt and eval status |
+| `tk handoff <id> -o <next-owner> [-a <actor>] [-s <sid>] [-n <note>]` | `tk ho` | Transfer ownership while preserving session history and appending handoff context |
+| `tk done <ids>` / `tk done --pending` | `tk d` | Sign off at terminal (`-y` skips prompt; bulk sign-off summarizes once). Configured reviewers may close `approver: reviewer` tasks with `-a <reviewer>` |
 | `tk auto <ids>` / `tk auto <ids> --off` | `tk auto` | Pre-approve an eval so passing submits close automatically |
-| `tk set <id> -t -p -o --due --dod --eval -d` | `tk set` | Update card fields directly from the CLI |
+| `tk set <id> -t -p -o --due --dod --eval -d --approver` | `tk set` | Update card fields directly from the CLI |
 | `tk edit <id>` / `tk open [<id>]` | `tk e` / `tk o` | Open card in `$EDITOR`, or board/card in Obsidian |
 | `tk find [query]` / `tk find -i` | `tk f` | Fuzzy search (`-i` opens interactive `fzf` + `bat` preview) |
 | `tk tree` | `tk tree` | Render dependency DAG tree for active tasks |
@@ -173,6 +175,7 @@ allow_non_tty_yes = false      # set true to allow `tk d -y` / `tk auto -y` for 
 assign_on_claim = false        # set true to leave new tasks unassigned until `tk c`
 stale_eval_days = 7            # warn at sign-off when a receipt is at least N days old (0 disables)
 agent_session_vars = []        # extra agent env vars (global config only)
+reviewers = []                 # agents allowed to approve `approver: reviewer` tasks (global config only)
 
 # [policy.agent_commands.my-agent]   # custom resume/continue templates (global config only)
 # continue_cmd = "my-agent -c"
@@ -183,7 +186,7 @@ on_done = "~/bin/tk-queue"     # runs after a card becomes done (global config o
 hook_timeout_secs = 30
 ```
 
-For security, `[hooks]`, `agent_session_vars`, and `agent_commands` are honored **only** in `~/.config/tkmd/config.toml`, never in repo-local `.tkmd.toml`.
+For security, `[hooks]`, `reviewers`, `agent_session_vars`, and `agent_commands` are honored **only** in `~/.config/tkmd/config.toml`, never in repo-local `.tkmd.toml`. Approval tiers (`human` default, `reviewer`, `eval`) control who may close a task. For `approver: reviewer`, the approving actor must be listed in global `[policy].reviewers`, must be distinct from both `owner` and `receipt.submitted_by`, and must verify a fresh passing receipt.
 
 ### Event Stream & Optional DuckDB Queries
 
