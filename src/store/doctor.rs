@@ -95,6 +95,18 @@ impl TaskStore {
                     id
                 ));
             }
+            if card
+                .meta
+                .approval
+                .as_deref()
+                .is_some_and(|a| a.starts_with("reviewer:"))
+                && !mine.iter().any(|e| e.action == "approved")
+            {
+                issues.push(format!(
+                    "{}: approved by reviewer without a recorded `approved` event",
+                    id
+                ));
+            }
             if card.meta.status == TaskStatus::Blocked
                 && !card.meta.blocked_by.is_empty()
                 && self.open_blockers(&card)?.is_empty()

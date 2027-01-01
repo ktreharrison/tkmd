@@ -3321,3 +3321,398 @@ fn test_replace_h2_section_covers_all_cases() {
         "# Title\n\n## Automated Eval\nnew\n"
     );
 }
+
+fn reviewer_store(name: &str, reviewers: &[&str]) -> (TaskStore, std::path::PathBuf) {
+    let (mut store, tmp) = hardening_store(name);
+    store.scope = CardScope::Global;
+    store.config.policy.reviewers = reviewers.iter().map(|s| (*s).to_string()).collect();
+    (store, tmp)
+}
+
+#[test]
+fn test_approver_defaults_to_human_and_updates_via_options() {
+    let (store, tmp) = reviewer_store("approver-default", &["alice"]);
+    let card = store
+        .add_task(
+            "p1 default approver",
+            None,
+            vec![],
+            Some("exit 0".into()),
+            None,
+        )
+        .unwrap();
+    assert_eq!(card.meta.approver, Approver::Human);
+
+    let legacy_path = PathBuf::from(&card.path);
+    let legacy_raw = fs::read_to_string(&legacy_path)
+        .unwrap()
+        .replace("approver: human\n", "");
+    fs::write(&legacy_path, legacy_raw).unwrap();
+    let reloaded = TaskStore::read_card(&legacy_path).unwrap();
+    assert_eq!(reloaded.meta.approver, Approver::Human);
+
+    let updated = store
+        .update_task_with_options(
+            "1",
+            UpdateTaskOptions {
+                approver: Some(Approver::Reviewer),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(updated.meta.approver, Approver::Reviewer);
+
+    let approved = store.approve_eval("1", Approval::Interactive).unwrap();
+    assert_eq!(approved.meta.approver, Approver::Eval);
+    assert!(approved.meta.approved_eval.is_some());
+
+    let downgraded = store
+        .update_task_with_options(
+            "1",
+            UpdateTaskOptions {
+                approver: Some(Approver::Human),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(downgraded.meta.approver, Approver::Human);
+    assert!(downgraded.meta.approved_eval.is_none());
+    assert!(downgraded.meta.approved_eval_inputs.is_empty());
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_local_config_strips_reviewers_and_reads_from_global_peer() {
+    let tmp = std::env::temp_dir().join(format!(
+        "tkmd-test-local-reviewers-ignored-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(tmp.join("tasks")).unwrap();
+    fs::write(
+        tmp.join(".tkmd.toml"),
+        format!(
+            r#"
+mode = "cli"
+vault_path = '{}'
+tasks_dir = "tasks"
+default_owner = "tester"
+[policy]
+reviewers = ["evil-reviewer"]
+"#,
+            tmp.display()
+        ),
+    )
+    .unwrap();
+
+    let mut local = TaskStore::load_local_store(&tmp).unwrap();
+    assert!(local.config.policy.reviewers.is_empty());
+    assert!(!local.is_configured_reviewer("evil-reviewer"));
+
+    let (global, gtmp) = reviewer_store("local-global-peer", &["trusted-rev"]);
+    local.peer = Some(Box::new(global));
+    assert!(!local.is_configured_reviewer("evil-reviewer"));
+    assert!(local.is_configured_reviewer("trusted-rev"));
+    assert!(local.is_configured_reviewer("@TRUSTED-REV"));
+
+    fs::write(
+        tmp.join(".tkmd.toml"),
+        format!(
+            r#"
+mode = "cli"
+vault_path = '{}'
+tasks_dir = "tasks"
+default_owner = "tester"
+[policy]
+reviewers = "malformed-not-a-list"
+"#,
+            tmp.display()
+        ),
+    )
+    .unwrap();
+    let local_malformed = TaskStore::load_local_store(&tmp).unwrap();
+    assert!(local_malformed.config.policy.reviewers.is_empty());
+
+    let _ = fs::remove_dir_all(&tmp);
+    let _ = fs::remove_dir_all(&gtmp);
+}
+
+#[test]
+fn test_reviewer_approval_happy_path_and_cascade_unblock() {
+    let (store, tmp) = reviewer_store("reviewer-happy", &["codex"]);
+    store
+        .add_task_with_options(
+            "p1 blocker task @claude",
+            AddTaskOptions {
+                dod: vec!["Do work".into()],
+                eval: Some("exit 0".into()),
+                approver: Some(Approver::Reviewer),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store
+        .add_task("p1 downstream task needs:1", None, vec![], None, None)
+        .unwrap();
+    assert_eq!(
+        store.find_task("2").unwrap().meta.status,
+        TaskStatus::Blocked
+    );
+
+    store.claim_task("1", "claude", None, false).unwrap();
+    store
+        .submit_for_review("1", "claude", Some("Ready for review"), None)
+        .unwrap();
+
+    let done = store
+        .complete_task_confirmed("1", "codex", Some("LGTM"), Approval::Untrusted, None, false)
+        .unwrap();
+    assert_eq!(done.meta.status, TaskStatus::Done);
+    assert_eq!(done.meta.approval.as_deref(), Some("reviewer:codex"));
+    assert!(done.body.contains("Approved (`done`) by `codex`"));
+    assert_eq!(store.find_task("2").unwrap().meta.status, TaskStatus::Ready);
+
+    let events = store.read_events().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.action == "approved" && e.actor == "codex" && e.to_status == "done")
+    );
+    assert!(store.integrity_report().unwrap().is_empty());
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_reviewer_approval_security_checks() {
+    let (store, tmp) = reviewer_store("reviewer-security", &["claude", "codex"]);
+
+    let human_task = store
+        .add_task(
+            "p1 human gated @claude",
+            None,
+            vec![],
+            Some("exit 0".into()),
+            None,
+        )
+        .unwrap();
+    store
+        .claim_task(&human_task.meta.id, "claude", None, false)
+        .unwrap();
+    store
+        .submit_for_review(&human_task.meta.id, "claude", Some("done"), None)
+        .unwrap();
+    let err_human = store.approve_task("1", "codex", None).unwrap_err();
+    assert!(
+        err_human.to_string().contains("human sign-off"),
+        "unexpected error: {err_human}"
+    );
+
+    store
+        .add_task_with_options(
+            "p1 reviewer gated @claude",
+            AddTaskOptions {
+                eval: Some("exit 0".into()),
+                approver: Some(Approver::Reviewer),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store.claim_task("2", "claude", None, false).unwrap();
+    store
+        .submit_for_review("2", "claude", Some("done"), None)
+        .unwrap();
+
+    let err_unlisted = store.approve_task("2", "mallory", None).unwrap_err();
+    assert!(
+        err_unlisted
+            .to_string()
+            .contains("not in global [policy].reviewers"),
+        "unexpected error: {err_unlisted}"
+    );
+
+    let err_owner = store.approve_task("2", "claude", None).unwrap_err();
+    assert!(
+        err_owner.to_string().contains("cannot self-approve"),
+        "unexpected error: {err_owner}"
+    );
+
+    store
+        .handoff_task(
+            "2",
+            "hermes",
+            "claude",
+            Some("h-1".into()),
+            Some("take over"),
+        )
+        .unwrap();
+    let err_submitter = store.approve_task("2", "claude", None).unwrap_err();
+    assert!(
+        err_submitter.to_string().contains("submitted"),
+        "unexpected error: {err_submitter}"
+    );
+
+    let mut card2 = store.find_task("2").unwrap();
+    let old_ts = (chrono::Utc::now() - chrono::Duration::days(10)).to_rfc3339();
+    card2.meta.receipt.as_mut().unwrap().submitted_at = old_ts;
+    store.write_card(&card2).unwrap();
+    let err_stale_age = store.approve_task("2", "codex", None).unwrap_err();
+    assert!(
+        err_stale_age.to_string().contains("stale"),
+        "unexpected error: {err_stale_age}"
+    );
+
+    store
+        .handoff_task("2", "hermes", "codex", None, None)
+        .unwrap();
+    let mut card2_eval = store.find_task("2").unwrap();
+    card2_eval.meta.eval = Some("exit 0 && echo tampered".into());
+    card2_eval.meta.receipt.as_mut().unwrap().submitted_at = Local::now().to_rfc3339();
+    store.write_card(&card2_eval).unwrap();
+    let err_changed_eval = store.approve_task("2", "codex", None).unwrap_err();
+    assert!(
+        err_changed_eval
+            .to_string()
+            .contains("eval command changed"),
+        "unexpected error: {err_changed_eval}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_reject_task_transitions_and_guards() {
+    let (store, tmp) = reviewer_store("reject-task", &["codex"]);
+    store
+        .add_task_with_options(
+            "p1 rejectable @claude",
+            AddTaskOptions {
+                eval: Some("exit 0".into()),
+                approver: Some(Approver::Reviewer),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    assert!(store.reject_task("1", "codex", "not ready", false).is_err());
+
+    store.claim_task("1", "claude", None, false).unwrap();
+    assert!(store.reject_task("1", "codex", "not ready", false).is_err());
+
+    store
+        .submit_for_review("1", "claude", Some("submitted"), None)
+        .unwrap();
+    assert!(store.reject_task("1", "codex", "   ", false).is_err());
+
+    let rejected = store
+        .reject_task("1", "codex", "Add edge-case test", false)
+        .unwrap();
+    assert_eq!(rejected.meta.status, TaskStatus::InProgress);
+    assert_eq!(rejected.meta.owner, "claude");
+    assert!(rejected.meta.receipt.is_none());
+    assert!(rejected.meta.eval_status.is_none());
+    assert!(rejected.body.contains("Rejected by `codex`"));
+    assert!(rejected.body.contains("Add edge-case test"));
+
+    store
+        .submit_for_review("1", "claude", Some("resubmitted"), None)
+        .unwrap();
+    let unassigned = store
+        .reject_task("1", "codex", "Needs redesign", true)
+        .unwrap();
+    assert_eq!(unassigned.meta.status, TaskStatus::Ready);
+    assert!(unassigned.meta.owner.is_empty());
+    assert!(unassigned.meta.receipt.is_none());
+    assert!(unassigned.meta.eval_status.is_none());
+
+    let events = store.read_events().unwrap();
+    assert_eq!(events.iter().filter(|e| e.action == "rejected").count(), 2);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_handoff_preserves_session_history_and_logs_event() {
+    let (store, tmp) = reviewer_store("handoff-task", &["codex"]);
+    store
+        .add_task(
+            "p1 handoff task @claude",
+            None,
+            vec![],
+            None,
+            Some("c-sess-1".into()),
+        )
+        .unwrap();
+    store
+        .claim_task("1", "claude", Some("c-sess-1".into()), false)
+        .unwrap();
+
+    let ho1 = store
+        .handoff_task(
+            "1",
+            "codex",
+            "claude",
+            Some("x-sess-2".into()),
+            Some("See [[specs/handoff]]"),
+        )
+        .unwrap();
+    assert_eq!(ho1.meta.owner, "codex");
+    assert_eq!(ho1.meta.session_id.as_deref(), Some("x-sess-2"));
+    assert!(ho1.meta.sessions.contains(&"claude: c-sess-1".to_string()));
+    assert!(ho1.meta.sessions.contains(&"codex: x-sess-2".to_string()));
+    assert!(ho1.body.contains("Handed off by `claude`"));
+    assert!(ho1.body.contains("[[specs/handoff]]"));
+
+    let ho2 = store
+        .handoff_task(
+            "1",
+            "codex",
+            "codex",
+            Some("x-sess-3".into()),
+            Some("Second codex session"),
+        )
+        .unwrap();
+    assert!(ho2.meta.sessions.contains(&"codex: x-sess-2".to_string()));
+    assert!(ho2.meta.sessions.contains(&"codex: x-sess-3".to_string()));
+
+    let events = store.read_events().unwrap();
+    assert_eq!(events.iter().filter(|e| e.action == "handoff").count(), 2);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_reviewer_approval_blocks_stale_git_worktree() {
+    if !git_available() {
+        return;
+    }
+    let (mut store, tmp) = reviewer_store("reviewer-stale-git", &["codex"]);
+    store.config.policy.reviewers = vec!["codex".to_string()];
+    git(&tmp, &["init"]);
+    fs::write(tmp.join("app.txt"), "v1\n").unwrap();
+
+    store
+        .add_task_with_options(
+            "p1 git checked @claude",
+            AddTaskOptions {
+                eval: Some("exit 0".into()),
+                approver: Some(Approver::Reviewer),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store.claim_task("1", "claude", None, false).unwrap();
+    store
+        .submit_for_review("1", "claude", Some("v1 ready"), None)
+        .unwrap();
+
+    fs::write(tmp.join("app.txt"), "v2\n").unwrap();
+    let err = store.approve_task("1", "codex", None).unwrap_err();
+    assert!(
+        err.to_string().contains("output changed"),
+        "unexpected error: {err}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}

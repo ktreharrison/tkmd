@@ -16,8 +16,8 @@ pub use config::{
 pub use lock::CardLock;
 
 use crate::model::{
-    CardScope, TaskCard, TaskFrontmatter, TaskStatus, agent_continue_cmd, agent_resume_cmd,
-    is_human, register_agent_policy, set_human_owner,
+    Approver, CardScope, TaskCard, TaskFrontmatter, TaskStatus, agent_continue_cmd,
+    agent_resume_cmd, is_human, register_agent_policy, set_human_owner,
 };
 use crate::todotxt::parse_todotxt;
 use anyhow::{Context, Result, bail};
@@ -259,12 +259,16 @@ impl TaskStore {
             let mut table: toml::Table =
                 toml::from_str(&raw).with_context(|| format!("Invalid tkmd config {:?}", p))?;
             let had_hooks = table.remove("hooks").is_some();
+            if let Some(policy_table) = table.get_mut("policy").and_then(|v| v.as_table_mut()) {
+                policy_table.remove("reviewers");
+            }
             let mut cfg: AppConfig = toml::Value::Table(table)
                 .try_into()
                 .with_context(|| format!("Invalid tkmd config {:?}", p))?;
             cfg.hooks.ignored_board_table = had_hooks;
             cfg.policy.agent_session_vars.clear();
             cfg.policy.agent_commands.clear();
+            cfg.policy.reviewers.clear();
             cfg
         } else {
             AppConfig {
@@ -597,6 +601,7 @@ views:
                         ("dod", "multitext"),
                         ("eval", "text"),
                         ("eval_status", "text"),
+                        ("approver", "text"),
                     ];
                     for (k, v) in defaults {
                         if !types_obj.contains_key(k) {
@@ -899,6 +904,28 @@ views:
         None
     }
 
+    pub(crate) fn user_reviewers(&self) -> &[String] {
+        match self.scope {
+            CardScope::Global => &self.config.policy.reviewers,
+            CardScope::Local => self
+                .peer
+                .as_deref()
+                .map(|p| p.config.policy.reviewers.as_slice())
+                .unwrap_or(&[]),
+        }
+    }
+
+    pub(crate) fn is_configured_reviewer(&self, actor: &str) -> bool {
+        let clean = actor.trim().trim_start_matches('@');
+        if clean.is_empty() {
+            return false;
+        }
+        self.user_reviewers()
+            .iter()
+            .any(|r| r.trim().trim_start_matches('@').eq_ignore_ascii_case(clean))
+    }
+
+    #[cfg(test)]
     pub fn add_task(
         &self,
         raw_input: &str,
@@ -907,9 +934,20 @@ views:
         eval: Option<String>,
         session_id: Option<String>,
     ) -> Result<TaskCard> {
-        self.add_task_with_ships_to(raw_input, details, dod, eval, session_id, None)
+        self.add_task_with_options(
+            raw_input,
+            AddTaskOptions {
+                details,
+                dod,
+                eval,
+                session_id,
+                ships_to: None,
+                approver: None,
+            },
+        )
     }
 
+    #[allow(dead_code)]
     pub fn add_task_with_ships_to(
         &self,
         raw_input: &str,
@@ -919,6 +957,32 @@ views:
         session_id: Option<String>,
         ships_to: Option<String>,
     ) -> Result<TaskCard> {
+        self.add_task_with_options(
+            raw_input,
+            AddTaskOptions {
+                details,
+                dod,
+                eval,
+                session_id,
+                ships_to,
+                approver: None,
+            },
+        )
+    }
+
+    pub fn add_task_with_options(
+        &self,
+        raw_input: &str,
+        opts: AddTaskOptions<'_>,
+    ) -> Result<TaskCard> {
+        let AddTaskOptions {
+            details,
+            dod,
+            eval,
+            session_id,
+            ships_to,
+            approver,
+        } = opts;
         let mut parsed = parse_todotxt(raw_input, &self.config.default_owner);
         if self.config.policy.assign_on_claim && parse_todotxt(raw_input, "").owner.is_empty() {
             parsed.owner = String::new();
@@ -982,6 +1046,7 @@ views:
             claimed_eval: None,
             receipt: None,
             approval: None,
+            approver: approver.unwrap_or_default(),
             ships_to: ships_to
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
@@ -1491,6 +1556,38 @@ views:
         new_details: Option<String>,
         new_ships_to: Option<String>,
     ) -> Result<TaskCard> {
+        self.update_task_with_options(
+            query,
+            UpdateTaskOptions {
+                title: new_title,
+                priority: new_priority,
+                owner: new_owner,
+                due: new_due,
+                dod: new_dod,
+                eval: new_eval,
+                details: new_details,
+                ships_to: new_ships_to,
+                approver: None,
+            },
+        )
+    }
+
+    pub fn update_task_with_options(
+        &self,
+        query: &str,
+        opts: UpdateTaskOptions,
+    ) -> Result<TaskCard> {
+        let UpdateTaskOptions {
+            title: new_title,
+            priority: new_priority,
+            owner: new_owner,
+            due: new_due,
+            dod: new_dod,
+            eval: new_eval,
+            details: new_details,
+            ships_to: new_ships_to,
+            approver: new_approver,
+        } = opts;
         let mut card = self.find_task(query)?;
         let _lock = Self::lock_card(Path::new(&card.path))?;
         let orig_scope = card.scope;
@@ -1601,9 +1698,19 @@ views:
             }
         }
 
+        if let Some(tier) = new_approver {
+            card.meta.approver = tier;
+            changes.push(format!("approver -> {}", tier));
+            if tier != Approver::Eval && card.meta.approved_eval.is_some() {
+                card.meta.approved_eval = None;
+                card.meta.approved_eval_inputs.clear();
+                changes.push("auto-accept revoked (approver changed)".to_string());
+            }
+        }
+
         if changes.is_empty() {
             bail!(
-                "No updates specified. Use --title, --priority, --owner, --due, --dod, --eval, --details, or --ships-to"
+                "No updates specified. Use --title, --priority, --owner, --due, --dod, --eval, --details, --ships-to, or --approver"
             );
         }
 
@@ -1666,6 +1773,86 @@ views:
             return Err(err);
         }
         Ok(card)
+    }
+
+    pub fn handoff_task(
+        &self,
+        query: &str,
+        next_owner: &str,
+        actor: &str,
+        session_id: Option<String>,
+        note: Option<&str>,
+    ) -> Result<TaskCard> {
+        let next_owner = sanitize_text(next_owner.trim().trim_start_matches('@')).to_lowercase();
+        if next_owner.is_empty() {
+            bail!("Next owner cannot be empty");
+        }
+        let clean_actor = sanitize_text(actor.trim().trim_start_matches('@')).to_lowercase();
+        if clean_actor.is_empty() {
+            bail!("Actor cannot be empty");
+        }
+        let clean_sid = session_id
+            .map(|s| sanitize_text(s.trim()))
+            .filter(|s| !s.is_empty());
+        let clean_note = note
+            .map(|n| sanitize_text(&n.split_whitespace().collect::<Vec<_>>().join(" ")))
+            .filter(|n| !n.is_empty());
+        if let Some(ref n) = clean_note
+            && n.chars().count() > MAX_NOTE_CHARS
+        {
+            bail!("Handoff note is longer than {} characters", MAX_NOTE_CHARS);
+        }
+
+        self.mutate_open_card_locked(query, "closed tasks cannot be handed off", |card| {
+            let prev_owner = card.meta.owner.clone();
+            let prev_sid = card.meta.session_id.clone();
+            if !prev_owner.is_empty() {
+                Self::record_session_on_card(card, &prev_owner, prev_sid.as_deref());
+            }
+            card.meta.owner = next_owner.clone();
+            if let Some(ref sid) = clean_sid {
+                card.meta.session_id = Some(sid.clone());
+                if !is_human(&next_owner) && next_owner != "agent" {
+                    let latest = format!("{next_owner}: latest");
+                    let entry = format!("{next_owner}: {sid}");
+                    if let Some(existing) = card.meta.sessions.iter_mut().find(|e| **e == latest) {
+                        *existing = entry;
+                    } else if !card.meta.sessions.contains(&entry) {
+                        card.meta.sessions.push(entry);
+                    }
+                }
+            }
+
+            let now_ts = Local::now().format("%Y-%m-%d %H:%M").to_string();
+            let from_part = if prev_owner.is_empty() {
+                "unassigned".to_string()
+            } else {
+                format!("`{prev_owner}`")
+            };
+            let sess_part = clean_sid
+                .as_deref()
+                .map(|s| format!(" (session `{s}`)"))
+                .unwrap_or_default();
+            let note_part = clean_note
+                .as_deref()
+                .map(|n| format!(": {n}"))
+                .unwrap_or_default();
+            card.body = format!(
+                "{}\n- `{}`: Handed off by `{}` from {} to `{}`{}{}.",
+                card.body.trim_end(),
+                now_ts,
+                clean_actor,
+                from_part,
+                next_owner,
+                sess_part,
+                note_part
+            );
+            Ok(CardMutationEvent {
+                action: "handoff",
+                actor: clean_actor,
+                session_id: clean_sid.as_deref(),
+            })
+        })
     }
 
     pub fn add_note(
@@ -2270,6 +2457,29 @@ pub fn notes_since_claim(card: &TaskCard) -> Vec<String> {
         .filter(|l| l.starts_with("- `") && l.contains(&format!(": {}`", NOTE_MARKER)))
         .map(|l| l.trim_start_matches("- ").to_string())
         .collect()
+}
+
+#[derive(Default)]
+pub struct AddTaskOptions<'a> {
+    pub details: Option<&'a str>,
+    pub dod: Vec<String>,
+    pub eval: Option<String>,
+    pub session_id: Option<String>,
+    pub ships_to: Option<String>,
+    pub approver: Option<Approver>,
+}
+
+#[derive(Default)]
+pub struct UpdateTaskOptions {
+    pub title: Option<String>,
+    pub priority: Option<String>,
+    pub owner: Option<String>,
+    pub due: Option<String>,
+    pub dod: Vec<String>,
+    pub eval: Option<String>,
+    pub details: Option<String>,
+    pub ships_to: Option<String>,
+    pub approver: Option<Approver>,
 }
 
 struct CardMutationEvent<'a> {

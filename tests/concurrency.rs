@@ -899,3 +899,133 @@ fn cpm_cli_renders_footer_and_dep_tree_matches_uppercase_id() {
     assert!(!tree.contains("tk-003"), "tree:\n{tree}");
     assert!(!tree.contains("tk-004"), "tree:\n{tree}");
 }
+
+#[test]
+fn orchestration_primitives_cli_and_local_reviewers_ignored() {
+    let sb = Sandbox::new("orchestration-cli");
+    let repo = sb.root.join("repo");
+    std::fs::create_dir_all(repo.join("tasks")).unwrap();
+    let cfg_dir = sb.root.join("home/.config/tkmd");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        format!(
+            r#"
+mode = "cli"
+vault_path = '{}'
+tasks_dir = "tasks"
+default_owner = "tester"
+[policy]
+reviewers = ["codex"]
+"#,
+            sb.vault().display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".tkmd.toml"),
+        format!(
+            r#"
+mode = "cli"
+vault_path = '{}'
+tasks_dir = "tasks"
+default_owner = "tester"
+[policy]
+reviewers = ["evil"]
+"#,
+            repo.display()
+        ),
+    )
+    .unwrap();
+    let init_git = Command::new("git")
+        .args(["-C", &repo.to_string_lossy(), "init"])
+        .output()
+        .expect("git init");
+    assert!(init_git.status.success());
+    std::fs::write(repo.join("work.txt"), "v1\n").unwrap();
+
+    let run = |args: &[&str]| {
+        let mut c = sb.cmd(args);
+        c.current_dir(&repo).env_remove("TASKMD_DIR");
+        c.output().expect("run tk in repo")
+    };
+    let ok = |args: &[&str]| {
+        let o = run(args);
+        assert!(
+            o.status.success(),
+            "tk {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8_lossy(&o.stdout).to_string()
+    };
+
+    ok(&[
+        "add",
+        "p1",
+        "orchestrated",
+        "--eval",
+        "exit 0",
+        "--approver",
+        "reviewer",
+    ]);
+    ok(&["add", "p1", "human-gated", "--eval", "exit 0"]);
+    ok(&["add", "p1", "downstream", "needs:1"]);
+
+    ok(&["c", "1", "-o", "claude", "-s", "c-1"]);
+    ok(&["r", "1", "-a", "claude", "-n", "ready"]);
+    ok(&["c", "2", "-o", "claude", "-s", "c-2"]);
+    ok(&["r", "2", "-a", "claude", "-n", "ready"]);
+
+    assert!(!run(&["d", "1", "-a", "evil"]).status.success());
+    assert!(!run(&["d", "1", "-a", "claude"]).status.success());
+    assert!(!run(&["d", "2", "-a", "codex"]).status.success());
+
+    ok(&["rej", "1", "-a", "codex", "-n", "Add coverage"]);
+    ok(&[
+        "ho", "1", "-o", "hermes", "-a", "claude", "-s", "h-1", "-n", "handoff",
+    ]);
+    ok(&["r", "1", "-a", "hermes", "-n", "fixed"]);
+
+    std::fs::write(repo.join("work.txt"), "v2\n").unwrap();
+    assert!(!run(&["d", "1", "-a", "codex"]).status.success());
+
+    ok(&["r", "1", "-a", "hermes", "-n", "resubmitted"]);
+    ok(&["d", "1", "-a", "codex", "-n", "LGTM"]);
+
+    let card1 = std::fs::read_to_string(
+        std::fs::read_dir(repo.join("tasks"))
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("tk-001")
+            })
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(Sandbox::field(&card1, "status").as_deref(), Some("done"));
+    assert_eq!(
+        Sandbox::field(&card1, "approval").as_deref(),
+        Some("reviewer:codex")
+    );
+    assert!(card1.contains("claude: c-1"), "lost session:\n{card1}");
+    assert!(card1.contains("hermes: h-1"), "missing session:\n{card1}");
+
+    let card3 = std::fs::read_to_string(
+        std::fs::read_dir(repo.join("tasks"))
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("tk-003")
+            })
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(Sandbox::field(&card3, "status").as_deref(), Some("ready"));
+}

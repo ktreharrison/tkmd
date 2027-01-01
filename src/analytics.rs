@@ -350,6 +350,9 @@ pub fn print_history(
             }
             "pending-close" => format!("{BOLD}{PURPLE}◐ review     {RESET}"),
             "completed" => format!("{BOLD}{GREEN}✓ completed  {RESET}"),
+            "approved" => format!("{BOLD}{GREEN}✓ approved   {RESET}"),
+            "rejected" => format!("{BOLD}{RED}↩ rejected   {RESET}"),
+            "handoff" => format!("{AQUA}⇄ handoff    {RESET}"),
             "note" => format!("{AQUA}✎ note       {RESET}"),
             other => format!("{:<13}", truncate_vis(other, 13)),
         };
@@ -491,7 +494,10 @@ pub fn compute_stats_from_data(
                     active_durations.push((ts - *cl_ts).num_seconds().max(0));
                 }
             }
-            "completed" => {
+            "rejected" => {
+                review_at.remove(&ev.id);
+            }
+            "completed" | "approved" | "auto-accepted" => {
                 if let Some(rev_ts) = review_at.get(&ev.id) {
                     completed_review_waits.push((ts - *rev_ts).num_seconds().max(0));
                 } else if let Some(cl_ts) = claimed_at.get(&ev.id) {
@@ -1945,6 +1951,7 @@ mod tests {
                 claimed_eval: None,
                 receipt: None,
                 approval: None,
+                approver: crate::model::Approver::Human,
                 ships_to: None,
                 approved_eval: None,
                 claimed_eval_inputs: Default::default(),
@@ -1984,6 +1991,7 @@ mod tests {
                 claimed_eval: None,
                 receipt: None,
                 approval: None,
+                approver: crate::model::Approver::Human,
                 ships_to: None,
                 approved_eval: None,
                 claimed_eval_inputs: Default::default(),

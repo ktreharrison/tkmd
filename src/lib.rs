@@ -100,6 +100,9 @@ enum Commands {
         /// Where this change lands (e.g. `origin/main` or a PR/CR URL), checked at sign-off
         #[arg(long)]
         ships_to: Option<String>,
+        /// Approval tier: human (default), reviewer, or eval
+        #[arg(long, value_enum)]
+        approver: Option<model::Approver>,
     },
     /// List tasks (alias: `l`)
     #[command(visible_alias = "l")]
@@ -224,6 +227,39 @@ enum Commands {
         #[arg(short, long)]
         note: Option<String>,
     },
+    /// Reject a pending-close task back to in-progress (or ready with --unassign) (alias: `rej`)
+    #[command(visible_alias = "rej")]
+    Reject {
+        /// Task ID (e.g. 1 or tk-001)
+        id: String,
+        /// Who is rejecting the task (default: you at a terminal, `agent` otherwise)
+        #[arg(short, long)]
+        actor: Option<String>,
+        /// Required rejection feedback appended to the execution log
+        #[arg(short, long)]
+        note: String,
+        /// Return task to ready and clear owner instead of keeping it in-progress
+        #[arg(long)]
+        unassign: bool,
+    },
+    /// Hand off a task to another owner while preserving session history (alias: `ho`)
+    #[command(visible_alias = "ho")]
+    Handoff {
+        /// Task ID (e.g. 1 or tk-001)
+        id: String,
+        /// Next owner handle (e.g. codex, claude, ken)
+        #[arg(short, long)]
+        owner: String,
+        /// Who is performing the handoff (default: you at a terminal, `agent` otherwise)
+        #[arg(short, long)]
+        actor: Option<String>,
+        /// Optional session ID for the next owner
+        #[arg(short, long)]
+        session: Option<String>,
+        /// Optional handoff context or [[wikilink]] note
+        #[arg(short, long)]
+        note: Option<String>,
+    },
     /// Append a note to a task's execution log (spec, DoD and eval are untouched), e.g.
     /// `tk note 3 built X instead of Y because ...`. Shown at sign-off.
     Note {
@@ -288,6 +324,9 @@ enum Commands {
         /// Set or clear where this change lands (e.g. `origin/main` or a PR/CR URL); pass "" to clear
         #[arg(long)]
         ships_to: Option<String>,
+        /// Update approval tier: human, reviewer, or eval
+        #[arg(long, value_enum)]
+        approver: Option<model::Approver>,
     },
     /// Open a task card or Kanban board in Obsidian (or $EDITOR in CLI mode) (alias: `o`)
     #[command(visible_alias = "o")]
@@ -1474,13 +1513,20 @@ fn print_review_card_summary(store: &TaskStore, c: &TaskCard) {
         .map(|d| format!(" {ORANGE}[stale: {}d]{RESET}", d))
         .unwrap_or_default();
 
+    let approver_tag = if c.meta.approver != model::Approver::Human {
+        format!(" {AQUA}[approver: {}]{RESET}", c.meta.approver)
+    } else {
+        String::new()
+    };
+
     println!(
-        "  {BOLD}{:<6}{RESET} {} {} [{}]{} {} {DIM}-> tk d {}{RESET}",
+        "  {BOLD}{:<6}{RESET} {} {} [{}]{}{} {} {DIM}-> tk d {}{RESET}",
         c.meta.id,
         color_priority(&c.meta.priority),
         color_owner(&c.meta.owner, 9),
         ev_colored,
         stale_tag,
+        approver_tag,
         crate::store::sanitize_text(&c.meta.title),
         short_id
     );
@@ -1585,15 +1631,19 @@ pub fn run() -> Result<()> {
             eval,
             session,
             ships_to,
+            approver,
         } => {
             let input = shorthand.join(" ");
-            let card = store.add_task_with_ships_to(
+            let card = store.add_task_with_options(
                 &input,
-                details.as_deref(),
-                dod,
-                eval,
-                session,
-                ships_to,
+                store::AddTaskOptions {
+                    details: details.as_deref(),
+                    dod,
+                    eval,
+                    session_id: session,
+                    ships_to,
+                    approver,
+                },
             )?;
             println!(
                 "{GREEN}✓ Created{RESET} {BOLD}{}{RESET} [{}] ({}) -> {BOLD}{}{RESET}",
@@ -1706,6 +1756,12 @@ pub fn run() -> Result<()> {
                 println!(
                     "{DIM}Auto-accept:{RESET} {GREEN}closes when `{}` passes{RESET}",
                     a
+                );
+            }
+            if card.meta.approver != model::Approver::Human {
+                println!(
+                    "{DIM}Approver:{RESET}   {AQUA}{}{RESET}",
+                    card.meta.approver
                 );
             }
             let owning = store.owning_peer(&card).unwrap_or(&store);
@@ -1960,7 +2016,13 @@ pub fn run() -> Result<()> {
             actor,
             note,
         } => {
-            let actor = actor.unwrap_or_else(|| store.config.default_owner.clone());
+            let actor = actor.unwrap_or_else(|| {
+                if is_interactive() || non_tty_yes_allowed(&store, yes) {
+                    store.config.default_owner.clone()
+                } else {
+                    "agent".to_string()
+                }
+            });
             let cards = done_targets(&store, &ids, pending)?;
             if cards.is_empty() {
                 println!("{GREEN}  ✨ No tasks awaiting sign-off.{RESET}");
@@ -1999,6 +2061,43 @@ pub fn run() -> Result<()> {
             if failed > 0 {
                 anyhow::bail!("{} of {} task(s) not closed", failed, cards.len());
             }
+        }
+        Commands::Reject {
+            id,
+            actor,
+            note,
+            unassign,
+        } => {
+            let actor = default_actor(actor, &store);
+            let card = store.reject_task(&id, &actor, &note, unassign)?;
+            println!(
+                "{ORANGE}↩ Rejected{RESET} {BOLD}{}{RESET} -> `{}` (owner: `{}`): {}",
+                card.meta.id,
+                card.meta.status.as_str(),
+                if card.meta.owner.is_empty() {
+                    "unassigned"
+                } else {
+                    card.meta.owner.as_str()
+                },
+                crate::store::sanitize_text(&card.meta.title)
+            );
+        }
+        Commands::Handoff {
+            id,
+            owner,
+            actor,
+            session,
+            note,
+        } => {
+            let actor = default_actor(actor, &store);
+            let card = store.handoff_task(&id, &owner, &actor, session, note.as_deref())?;
+            println!(
+                "{AQUA}⇄ Handed off{RESET} {BOLD}{}{RESET} to `{}` (by `{}`): {}",
+                card.meta.id,
+                crate::store::sanitize_text(&card.meta.owner),
+                crate::store::sanitize_text(&actor),
+                crate::store::sanitize_text(&card.meta.title)
+            );
         }
         Commands::Note {
             id,
@@ -2046,9 +2145,21 @@ pub fn run() -> Result<()> {
             eval,
             details,
             ships_to,
+            approver,
         } => {
-            let card = store.update_task_with_ships_to(
-                &id, title, priority, owner, due, dod, eval, details, ships_to,
+            let card = store.update_task_with_options(
+                &id,
+                store::UpdateTaskOptions {
+                    title,
+                    priority,
+                    owner,
+                    due,
+                    dod,
+                    eval,
+                    details,
+                    ships_to,
+                    approver,
+                },
             )?;
             println!(
                 "{GREEN}✏️  Updated{RESET} {BOLD}{}{RESET} ({})",
@@ -4426,5 +4537,74 @@ mod tests {
             table_widths.iter().all(|&w| w == first_w),
             "table borders misaligned: {table_widths:?}"
         );
+    }
+
+    #[test]
+    fn test_cli_parse_orchestration_commands() {
+        match Cli::try_parse_from(["tk", "add", "p1", "task", "--approver", "reviewer"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Add { approver, .. }) => {
+                assert_eq!(approver, Some(model::Approver::Reviewer));
+            }
+            other => panic!("Expected Add, got {:?}", other),
+        }
+        match Cli::try_parse_from(["tk", "set", "1", "--approver", "eval"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Update { approver, .. }) => {
+                assert_eq!(approver, Some(model::Approver::Eval));
+            }
+            other => panic!("Expected Update, got {:?}", other),
+        }
+        match Cli::try_parse_from([
+            "tk",
+            "rej",
+            "1",
+            "-a",
+            "codex",
+            "-n",
+            "Needs tests",
+            "--unassign",
+        ])
+        .unwrap()
+        .command
+        {
+            Some(Commands::Reject {
+                id,
+                actor,
+                note,
+                unassign,
+            }) => {
+                assert_eq!(id, "1");
+                assert_eq!(actor.as_deref(), Some("codex"));
+                assert_eq!(note, "Needs tests");
+                assert!(unassign);
+            }
+            other => panic!("Expected Reject, got {:?}", other),
+        }
+        match Cli::try_parse_from([
+            "tk", "ho", "1", "-o", "codex", "-a", "claude", "-s", "x-1", "-n", "context",
+        ])
+        .unwrap()
+        .command
+        {
+            Some(Commands::Handoff {
+                id,
+                owner,
+                actor,
+                session,
+                note,
+            }) => {
+                assert_eq!(id, "1");
+                assert_eq!(owner, "codex");
+                assert_eq!(actor.as_deref(), Some("claude"));
+                assert_eq!(session.as_deref(), Some("x-1"));
+                assert_eq!(note.as_deref(), Some("context"));
+            }
+            other => panic!("Expected Handoff, got {:?}", other),
+        }
     }
 }

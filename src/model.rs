@@ -108,6 +108,47 @@ impl TaskStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum Approver {
+    #[default]
+    Human,
+    Reviewer,
+    Eval,
+}
+
+impl Approver {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Human => "human",
+            Self::Reviewer => "reviewer",
+            Self::Eval => "eval",
+        }
+    }
+}
+
+impl std::fmt::Display for Approver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for Approver {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_lowercase().as_str() {
+            "human" => Ok(Self::Human),
+            "reviewer" => Ok(Self::Reviewer),
+            "eval" => Ok(Self::Eval),
+            other => anyhow::bail!(
+                "Invalid approver '{}': expected 'human', 'reviewer', or 'eval'",
+                other
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskFrontmatter {
     pub id: String,
@@ -155,6 +196,8 @@ pub struct TaskFrontmatter {
     pub approved_eval_inputs: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<String>,
+    #[serde(default)]
+    pub approver: Approver,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ships_to: Option<String>,
     pub created: String,
@@ -359,6 +402,7 @@ mod tests {
             ships_to: None,
             receipt: None,
             approval: None,
+            approver: Approver::Human,
             created: "2026-10-01".to_string(),
             updated: "2026-10-01".to_string(),
             _organized: true,
